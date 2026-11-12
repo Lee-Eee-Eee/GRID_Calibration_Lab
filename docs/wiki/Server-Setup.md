@@ -1,43 +1,41 @@
 # 服务器安装与浏览器连接
 
-工作台的 Python 服务和计算运行在 GRID 服务器，浏览器在自己的电脑上打开。每位成员使用自己的服务器账号、环境和工作区，输入数据指向共享目录。
+在 GRID 服务器上运行 Python 服务和计算，通过 SSH 转发在自己的电脑上打开浏览器。每位成员使用自己的服务器账号、虚拟环境和工作区，读取服务器上的共享数据。
 
-下文 `grid` 是本机配置的 SSH 别名，应连接到本人的服务器账号。先在本地终端执行：
+下文 `grid` 是本机配置的 SSH 别名，指向本人的 GRID 服务器账号。在本地终端登录：
 
 ```bash
 ssh grid
 ```
 
-成功登录后，在服务器终端执行后续安装命令。
-
 ## 1. 在个人目录安装
 
-需要 Python 3.10 或更新版本；建议使用已有的 Python 3.11–3.13 环境。
+在服务器终端执行。项目要求 Python 3.10 或更新版本，成员可使用 Python 3.11。下面的 GitLab SSH 地址需要**执行克隆命令的环境**能访问该仓库。若代码已检出到个人目录，可从建立虚拟环境和安装开始。
 
 ```bash
 LAB_HOME="$HOME/calibration-workbench"
 mkdir -p "$LAB_HOME/src" "$LAB_HOME/workspace"
 git clone --branch feat/calibration-workbench \
-  https://github.com/Lee-Eee-Eee/GRID_Calibration_Lab.git \
+  git@git.tsinghua.edu.cn:litao24/GRID_Calibration_Lab.git \
   "$LAB_HOME/src/calibration_lib"
 python3 -m venv "$LAB_HOME/.venv"
-"$LAB_HOME/.venv/bin/python" -m pip install --upgrade pip
 "$LAB_HOME/.venv/bin/python" -m pip install "$LAB_HOME/src/calibration_lib[workbench]"
 ```
 
-仓库名称是 **GRID_Calibration_Lab**，Python 导入名仍为 `calibration_lib`，安装包名仍为 `grid-calibration-lib`。上述命令把代码安装到个人虚拟环境中，运行不依赖共享项目目录的写权限。
-
-确认安装：
+安装包名为 `grid-calibration-lib`，导入名为 `calibration_lib`。`[workbench]` 安装浏览器绘图所需的 Plotly。用下面两条命令核对安装位置和启动参数。
 
 ```bash
 "$LAB_HOME/.venv/bin/python" -c "import calibration_lib; print(calibration_lib.__file__)"
+"$LAB_HOME/.venv/bin/python" -m calibration_lib.workbench.server --help
 ```
 
 输出应位于自己的 `$HOME/calibration-workbench/.venv/` 下。
 
+服务器未配置 GitLab 仓库访问时，可在有访问权限的机器构建 wheel，再上传到服务器的个人目录安装。 [wheel 安装方式](../server_workbench.md)
+
 ## 2. 登记共享数据
 
-当前 14B / 15B 的共享根目录为 `/lime/GRID/calibration/cali_data`。在启动工作台服务前执行：
+14B / 15B 的共享根目录为 `/lime/GRID/calibration/cali_data`。准备命令读取其 `raw/14B`、`raw/15B` 和对应产品目录。在启动个人服务前执行：
 
 ```bash
 "$LAB_HOME/.venv/bin/python" -m calibration_lib.tools.server_workspace \
@@ -46,11 +44,7 @@ python3 -m venv "$LAB_HOME/.venv"
   --create-runs
 ```
 
-此命令完成以下准备：
-
-- 在个人工作区建立 `raw` 和 `shared-products` 软链接。
-- 登记默认数据 / 产品入口与确认的 14B / 15B 读取预设。
-- 建立可打开的试算；重复执行会保留已选配置版本并复用对应来源的已有试算。
+命令在个人工作区建立 `raw` 和 `shared-products` 软链接，登记默认目录与 14B / 15B 读取预设。`--create-runs` 同时创建可在浏览器打开的任务。再次执行时使用已有的匹配预设与任务。若在界面中手动建任务，可省去 `--create-runs`。
 
 目录关系如下：
 
@@ -68,21 +62,17 @@ python3 -m venv "$LAB_HOME/.venv"
         └── <run_id>/          # 每份试算的配置、任务与结果
 ```
 
-链接只连接服务器上的路径，原始事件不必下载到本地。选择输入目录、预设和已有结果的方法见[数据与读取预设](https://github.com/Lee-Eee-Eee/GRID_Calibration_Lab/wiki/Data-and-Presets)。
-
-准备命令使用仓库内的确认配置。其他成员个人工作区中后来发布的配置版本不会自动出现在自己的预设列表；15B Co60 双峰配置的建立方法见[EC 标定](https://github.com/Lee-Eee-Eee/GRID_Calibration_Lab/wiki/EC-Calibration)。
+原始事件留在服务器，任务、修订和新产品写入个人 `workspace/runs/`。其他载荷或单独的数据目录可通过界面登记。 [数据与读取预设](Data-and-Presets.md)
 
 ## 3. 启动个人服务
 
-同一台服务器的监听端口需要区分。与其他成员约定一个可用端口，下面以 **18780** 为例：
-
-若希望 SSH 断开后仍保留计算，先进入个人 `tmux` 会话：
+为服务选择服务器上的空闲端口，下面以 **18780** 为例。希望退出 SSH 后服务继续运行时，先在服务器建立个人 `tmux` 会话。
 
 ```bash
 tmux new -s grid-calibration
 ```
 
-在该会话内执行下面的启动命令；也可以直接在普通 SSH 终端执行：
+在该会话内执行启动命令：
 
 ```bash
 LAB_HOME="$HOME/calibration-workbench"
@@ -91,43 +81,42 @@ LAB_PORT=18780
   --workspace "$LAB_HOME/workspace" --port "$LAB_PORT"
 ```
 
-终端出现服务器地址和 Workspace 路径后，服务已启动。普通终端方式需保持连接；使用 `tmux` 时，按 `Ctrl+B`，再按 `D` 分离会话，以后用 `tmux attach -t grid-calibration` 返回。每个工作区使用一个服务进程。
+终端会打印监听地址和工作区路径。使用 `tmux` 时，按 `Ctrl+B` 再按 `D` 分离会话，以后用 `tmux attach -t grid-calibration` 返回。也可以在普通 SSH 终端中直接启动并保持该终端连接。
 
-若提示端口已占用，换一个 `LAB_PORT` 后重新启动；若提示此工作区已有 Workbench 服务，连接已有服务即可。
+每个工作区使用一个服务进程。若端口被其他服务占用，选择新的 `LAB_PORT`。若这个工作区已有个人服务，使用它的监听端口建立转发。
 
 ## 4. 在本地建立 SSH 转发
 
-在自己的电脑上另开一个终端，而不是在服务器终端中执行：
+在自己的电脑上另开终端，建立转发：
 
 ```bash
-ssh -N -L 18780:127.0.0.1:18780 -o ServerAliveInterval=20 grid
+ssh -N -L 127.0.0.1:18780:127.0.0.1:18780 -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 grid
 ```
 
-保持终端打开，在浏览器访问 **http://127.0.0.1:18780/**。
+保持该终端打开，在浏览器访问 `http://127.0.0.1:18780/`。如需检查隧道与服务，可在同一地址打开 `/api/health`，应得到 `{"status":"ok"}`。
 
-`-L` 的三个部分分别是：本地端口、服务器上的目标地址、服务器服务端口。若服务器实际使用 18766，而自己的本地 18780 已占用，可以改为：
+`-L` 的前两项是本地监听地址和端口，后两项是服务器侧的目标地址和服务端口。例如服务启动时使用 18766，本地端口可单独选为 28765：
 
 ```bash
-ssh -N -L 28765:127.0.0.1:18766 -o ServerAliveInterval=20 grid
+ssh -N -L 127.0.0.1:28765:127.0.0.1:18766 -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 grid
 ```
 
-此时打开 **http://127.0.0.1:28765/**。服务器启动参数使用的是 18766。
-
-浏览器关闭或 SSH 转发断开后，保存在服务器个人目录中的结果仍可恢复。重新建立转发，再打开相同工作区的服务即可继续。
+此时浏览器打开 `http://127.0.0.1:28765/`。转发断开后可以重建隧道，并打开同一服务和任务。
 
 ## 5. 开始操作与日常更新
 
-进入界面后，先选择载荷与试算。要使用自己的数据，打开顶部“选择数据 / 产品”，按[数据与读取预设](https://github.com/Lee-Eee-Eee/GRID_Calibration_Lab/wiki/Data-and-Presets)登记目录、检查配置并创建试算。
+进入界面后，先选择载荷和任务。使用自己的数据时，打开顶部 **选择数据 / 产品**，登记目录并核对读取预设。 [数据与读取预设](Data-and-Presets.md)
 
 更新版本时，在自己的服务完成当前任务后退出服务，再在服务器执行：
 
 ```bash
 LAB_HOME="$HOME/calibration-workbench"
-git -C "$LAB_HOME/src/calibration_lib" pull --ff-only origin feat/calibration-workbench
+git -C "$LAB_HOME/src/calibration_lib" pull --ff-only
+git -C "$LAB_HOME/src/calibration_lib" rev-parse --short HEAD
 "$LAB_HOME/.venv/bin/python" -m pip install --upgrade "$LAB_HOME/src/calibration_lib[workbench]"
 ```
 
-随后用原来的 `--workspace` 和端口重启。已有试算保存在该工作区的 `runs/` 下。
+上述命令适用于按第 1 节克隆并跟踪开发分支的检出。记下打印的提交编号，再以同一 `--workspace` 和端口启动个人服务。
 
 若只需重建个人目录索引，可执行：
 
@@ -137,6 +126,6 @@ LAB_HOME="$HOME/calibration-workbench"
   --workspace "$LAB_HOME/workspace" --refresh-index
 ```
 
-该操作从个人状态文件重建来源与试算关联，不启动计算。
+该命令从个人状态文件重建数据来源与任务的关联。开发检查和独立浏览器回归的命令见 [测试说明](../../tests/README.md)。
 
-下一步：[数据与读取预设](https://github.com/Lee-Eee-Eee/GRID_Calibration_Lab/wiki/Data-and-Presets) · [TB 标定](https://github.com/Lee-Eee-Eee/GRID_Calibration_Lab/wiki/TB-Calibration) · [EC 标定](https://github.com/Lee-Eee-Eee/GRID_Calibration_Lab/wiki/EC-Calibration)
+[数据与读取预设](Data-and-Presets.md) · [TB 标定](TB-Calibration.md) · [EC 标定](EC-Calibration.md)

@@ -1,1 +1,1 @@
-[GRID Calibration Lab](https://github.com/Lee-Eee-Eee/GRID_Calibration_Lab/tree/feat/calibration-workbench) · [教程首页](https://github.com/Lee-Eee-Eee/GRID_Calibration_Lab/wiki/Home) · [反馈问题](https://github.com/Lee-Eee-Eee/GRID_Calibration_Lab/issues)
+[GRID Calibration Lab](../../README.md) · [教程首页](Home.md) · [反馈问题](https://git.tsinghua.edu.cn/litao24/GRID_Calibration_Lab/-/issues)

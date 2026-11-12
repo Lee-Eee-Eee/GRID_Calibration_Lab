@@ -1,11 +1,12 @@
 **GRID Calibration Lab**
 
-- [教程首页](https://github.com/Lee-Eee-Eee/GRID_Calibration_Lab/wiki/Home)
-- [安装与连接](https://github.com/Lee-Eee-Eee/GRID_Calibration_Lab/wiki/Server-Setup)
-- [数据与预设](https://github.com/Lee-Eee-Eee/GRID_Calibration_Lab/wiki/Data-and-Presets)
-- [TB 温偏标定](https://github.com/Lee-Eee-Eee/GRID_Calibration_Lab/wiki/TB-Calibration)
-- [EC 能量标定](https://github.com/Lee-Eee-Eee/GRID_Calibration_Lab/wiki/EC-Calibration)
-- [复核与结果](https://github.com/Lee-Eee-Eee/GRID_Calibration_Lab/wiki/Review-and-Results)
-- [常见问题](https://github.com/Lee-Eee-Eee/GRID_Calibration_Lab/wiki/Troubleshooting)
+- [教程首页](Home.md)
+- [安装与连接](Server-Setup.md)
+- [数据与预设](Data-and-Presets.md)
+- [分层输入与结果复用](Layer-Inputs.md)
+- [TB 温偏标定](TB-Calibration.md)
+- [EC 能量标定](EC-Calibration.md)
+- [复核与结果](Review-and-Results.md)
+- [常见问题](Troubleshooting.md)
 
-[返回项目](https://github.com/Lee-Eee-Eee/GRID_Calibration_Lab/tree/feat/calibration-workbench)
+[返回项目](../../README.md)
