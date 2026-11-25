@@ -12,6 +12,19 @@ def compton_enabled(payload, channel, config=None):
             and (config or {}).get("enabled") is True)
 
 
+def plastic_tb_enabled(payload, channel, config=None):
+    return (str(payload).upper() in ("10B", "11B") and channel == 3
+            and (config or {}).get("method") == "spectral_alignment")
+
+
+def tb_model_pending(payload, channel, config=None):
+    return None if plastic_tb_enabled(payload, channel, config) else unsupported_spectral_model(payload, channel)
+
+
+def tb_channels(payload, config=None):
+    return tuple(ch for ch in range(4) if not tb_model_pending(payload, ch, config))
+
+
 def unsupported_spectral_model(payload: str, channel: int, config=None) -> str | None:
     """10B/11B plastic CH3 is outside the Gaussian photopeak workflow."""
     if str(payload).upper() in ("10B", "11B") and channel == 3 and not compton_enabled(payload, channel, config):

@@ -352,10 +352,18 @@ def configuration_impact(old_profile, new_profile, state=None, *, old_inventory=
                 add("EC_L2", "能线与本底映射", stems=stems)
 
     old_fitting, new_fitting = old.get("fitting", {}), new.get("fitting", {})
-    if _clean({key: value for key, value in old_fitting.items() if key != "plastic_compton"}) != _clean(
-        {key: value for key, value in new_fitting.items() if key != "plastic_compton"}
+    response_keys = {"plastic_compton", "plastic_tb_gain"}
+    if _clean({key: value for key, value in old_fitting.items() if key not in response_keys}) != _clean(
+        {key: value for key, value in new_fitting.items() if key not in response_keys}
     ):
         add("TB_L1", "TB 分箱与寻峰设置")
+    tb_old, tb_new = old_fitting.get("plastic_tb_gain", {}), new_fitting.get("plastic_tb_gain", {})
+    if _clean({key: val for key, val in tb_old.items() if key != "objective"}) != _clean(
+        {key: val for key, val in tb_new.items() if key != "objective"}
+    ):
+        add("TB_L1", "CH3 谱形基准设置", channels=[3])
+    elif tb_old.get("objective") != tb_new.get("objective"):
+        add("TB_L2", "CH3 曲面拟合目标", channels=[3])
     old_plastic, new_plastic = old_fitting.get("plastic_compton", {}), new_fitting.get("plastic_compton", {})
     correction_fields = ("enabled", "plastic_tb_correction", "source_backgrounds")
     if any(old_plastic.get(key) != new_plastic.get(key) for key in correction_fields):

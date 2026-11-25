@@ -24,7 +24,7 @@ import numpy as np
 from lmfit.models import ExponentialModel, GaussianModel, LinearModel, QuadraticModel
 
 from ..common.fit_policy import quality_warnings, unavailable_fit, usable_peak
-from ..common.spectral_models import detector_identity, photopeak_channels, unsupported_spectral_model
+from ..common.spectral_models import detector_identity, tb_channels, tb_model_pending, unsupported_spectral_model
 from ..common.utils import (
     DataLayout,
     read_json,
@@ -105,6 +105,9 @@ class ComputeAdapter:
 
     def observations(self, payload):
         return discover(self._base_config(payload)[1], self.acquisition) if self.acquisition else None
+
+    def plastic_tb_config(self):
+        return (self.acquisition or {}).get("fitting", {}).get("plastic_tb_gain", {})
 
     def response_config(self):
         return (self.acquisition or {}).get("fitting", {}).get("plastic_compton", {})
@@ -383,7 +386,8 @@ class ComputeAdapter:
                 seen.add(channel)
                 rows.append(
                     {
-                        **record,
+                        **(record if record.get("fit_mode") != "empirical_gain" else
+                           {key: value for key, value in record.items() if key != "model_parameters"}),
                         "id": f"{payload}:{stem}:{channel}",
                         "stem": stem,
                         "payload": payload,
@@ -435,7 +439,7 @@ class ComputeAdapter:
                     }
                 )
         for row in rows:
-            if reason := unsupported_spectral_model(self.detector_payload(payload), row["channel"]):
+            if reason := tb_model_pending(self.detector_payload(payload), row["channel"], self.plastic_tb_config()):
                 row.update(unsupported_spectral_model=reason, fit_status="model_pending", used=False,
                            center=None, gain=None, fit_quality={"accepted": False, "status": "model_pending"})
         return _clean(rows)
@@ -583,7 +587,7 @@ class ComputeAdapter:
             "hk_data": metadata["hk_data"],
             "histogram_config": histogram,
             "input_quality": input_quality,
-            "unsupported_spectral_model": unsupported_spectral_model(self.detector_payload(payload), channel),
+            "unsupported_spectral_model": tb_model_pending(self.detector_payload(payload), channel, self.plastic_tb_config()),
             "window_bounds": {"min": histogram["min"], "max": histogram["max"], "minimum_width": 8 * width},
             "default_window": {
                 "lo": (record or {}).get("window_lo") if (record or {}).get("window_lo") is not None else histogram["min"],
@@ -607,6 +611,11 @@ class ComputeAdapter:
                 }
             )
         fit_x = x[(x >= record["window_lo"]) & (x <= record["window_hi"])]
+        if record.get("fit_mode") == "empirical_gain":
+            from ..common.tb_gain import evaluate_spectral_gain
+
+            fit, template, background = evaluate_spectral_gain(fit_x, record["model_parameters"], components=True)
+            return _clean({**common, "fit": record, "curve": {"x": fit_x, "y": fit, "template": template, "background": background}})
         gaussian = GaussianModel().eval(
             x=fit_x, amplitude=record["amplitude"], center=record["center"], sigma=record["sigma"]
         )
@@ -643,7 +652,7 @@ class ComputeAdapter:
         selected_path, params = None, None
         for path in reversed(paths):
             try:
-                tb_package(path, required_channels=photopeak_channels(self.detector_payload(payload)))
+                tb_package(path, required_channels=tb_channels(self.detector_payload(payload), self.plastic_tb_config()))
                 records = read_json(path)
                 if isinstance(records, dict):
                     records = records["fit_params"]
@@ -698,6 +707,8 @@ class ComputeAdapter:
         used = [row for row in finite if row["used"]]
         residuals = np.array([row["residual"] for row in used])
         gains = np.array([row["center"] for row in used])
+        fit_diagnostics = next((row for row in (manifest.get("fit_params") or [])
+                                if isinstance(row, dict) and row.get("channel") == channel), {})
         return _clean(
             {
                 "params": params,
@@ -711,6 +722,9 @@ class ComputeAdapter:
                     "n_suspect": sum(row["suspect"] for row in used),
                     "rmse": np.sqrt(np.mean(residuals**2)) if used else None,
                     "mape_percent": np.mean(np.abs(residuals / gains)) * 100 if used else None,
+                    "max_abs_percent": np.max(np.abs(residuals / gains)) * 100 if used else None,
+                    "loo_max_abs_percent": fit_diagnostics.get("loo_max_abs_percent"),
+                    "loo_rms_percent": fit_diagnostics.get("loo_rms_percent"),
                     "chisquare": params.get("chisquare"),
                     "dof": max(len(used) - 5, 1),
                     "chi2_reduced": params.get("chisquare", 0) / max(len(used) - 5, 1),
@@ -908,7 +922,7 @@ class ComputeAdapter:
             metadata = read_parquet_metadata(path, "acquisition")
             explicit = layer in getattr(self, "explicit_input_layers", set())
             accepted = getattr(self, "accepted_input_profiles", {}).get(layer, [self.acquisition.get("_sha256")])
-            sha = metadata.get("profile_sha256")
+            sha = metadata.get("processing_profile_sha256", metadata.get("profile_sha256")) if layer == "EC_L1" else metadata.get("profile_sha256")
             prior_rule = getattr(self, "input_profile_rules", {}).get(sha)
             compatible_file = prior_rule is not None and prior_rule.get(layer) is not None and _stem(path.name) not in prior_rule[layer]
             if not explicit and sha not in accepted and not compatible_file:
@@ -992,7 +1006,7 @@ class ComputeAdapter:
             self._verify_acquisition_inputs(payload, product_root, "TB_L0", selection)
             windows = self._windows(payload, config, product_root)
             result = TBL1Processor(payload, product_root, response_payload=self.detector_payload(payload),
-                                  analysis_contract=contract["analysis_contract"]).process(
+                                  analysis_contract=contract["analysis_contract"], plastic_gain=self.plastic_tb_config()).process(
                 layout.get_tb_l0_dir(),
                 {
                     **TB_PROCESS_PARAMS,
@@ -1015,7 +1029,8 @@ class ComputeAdapter:
                     if path.name.removesuffix("_fit_results.l1.json") not in allowed:
                         path.unlink()
             (layout.get_tb_l0_dir() / "parquet").mkdir(parents=True, exist_ok=True)
-            result = TBL2Processor(payload, product_root, response_payload=self.detector_payload(payload)).process(
+            result = TBL2Processor(payload, product_root, response_payload=self.detector_payload(payload),
+                                     plastic_gain=self.plastic_tb_config()).process(
                 layout.get_tb_l1_dir(), layout.get_tb_l0_dir(), excluded_points=config.get("excluded", []),
                 **({"fit_channels": config["fit_channels"]} if config.get("fit_channels") else {}),
                 **({"analysis_contract": contract["analysis_contract"], "analysis_config": contract["analysis_config"]} if native else {})
@@ -1083,6 +1098,7 @@ class ComputeAdapter:
             hydrated = self._hydrate(payload, product_root, "EC_L0", selection)
             self._verify_acquisition_inputs(payload, product_root, "EC_L0", selection)
             result = ECL1Processor(payload, product_root, response_payload=self.detector_payload(payload),
+                                  processing_profile_sha256=(self.acquisition or {}).get("_sha256"),
                                   **contract).process(cfg, Path(tb_path), only_stems=selection)
         elif layer == "EC_L2":
             if tb_path is None or not Path(tb_path).is_file():
@@ -1237,7 +1253,7 @@ class ComputeAdapter:
                 if not expected_channels <= updated_channels:
                     errors.append(f"Incomplete EC L2 channels for {item['energy']}")
         if layer == "TB_L2" and any(not params for ch, params in enumerate(result.get("fit_params") or [None] * 4)
-                                   if not unsupported_spectral_model(self.detector_payload(payload), ch)):
+                                   if not tb_model_pending(self.detector_payload(payload), ch, self.plastic_tb_config())):
             errors.append("TB surface fit did not produce all four channels")
         if layer == "EC_L3":
             for channel in range(4):

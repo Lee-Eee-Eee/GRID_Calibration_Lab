@@ -23,7 +23,7 @@ from ...common.peak_finding import (
     fit_quality,
     propose_photopeaks,
 )
-from ...common.spectral_models import pending_peak_record, unsupported_spectral_model
+from ...common.spectral_models import pending_peak_record, plastic_tb_enabled, tb_model_pending
 from ...common.tb_peak_context import gain_guides
 from ...common.utils import (
     DataLayout,
@@ -48,7 +48,7 @@ class FitResult:
     x_cut: np.ndarray
     y_cut: np.ndarray
     best_fit: np.ndarray
-    gauss_fit: np.ndarray
+    gauss_fit: np.ndarray | None
     background_fit: np.ndarray
     residual: np.ndarray
     center: float
@@ -78,17 +78,20 @@ class FitResult:
     redchi: float = 0.0
     ndf: int = 0
     ordinate: str = "counts/bin"
+    model_parameters: dict | None = None
 
 
 class TBL1Processor:
     """TB L1层处理器 - 兼容旧流程拟合与绘图。"""
 
     def __init__(self, payload_name: str, product_root: Path, *, response_payload: str | None = None,
-                 analysis_contract: str | None = None):
+                 analysis_contract: str | None = None, plastic_gain: dict | None = None):
         self.payload_name = payload_name
         self.response_payload = response_payload or payload_name
         self.layout = DataLayout(product_root, payload_name)
         self._native_fit = analysis_contract == CONTRACT
+        self.plastic_gain = plastic_gain or {}
+        self._plastic_template = None
         self._active_bin_width = 1.0
 
     def process(
@@ -155,18 +158,21 @@ class TBL1Processor:
                 or any(type(ch) is not int or ch not in range(4) for ch in selected_channels)):
             raise ValueError("fit_channels must contain channel numbers 0–3")
         selected_channels = sorted(set(selected_channels))
-        skipped = [ch for ch in selected_channels if unsupported_spectral_model(self.response_payload, ch)]
-        results["skipped_channels"] = [{"channel": ch, "reason": unsupported_spectral_model(self.response_payload, ch)}
+        skipped = [ch for ch in selected_channels if tb_model_pending(self.response_payload, ch, self.plastic_gain)]
+        results["skipped_channels"] = [{"channel": ch, "reason": tb_model_pending(self.response_payload, ch, self.plastic_gain)}
                                        for ch in skipped]
         selected_channels = [ch for ch in selected_channels if ch not in skipped]
         if not selected_channels:
-            raise ValueError(unsupported_spectral_model(self.response_payload, skipped[0]))
+            raise ValueError(tb_model_pending(self.response_payload, skipped[0], self.plastic_gain))
         results["fit_channels"] = selected_channels
+        if 3 in selected_channels and plastic_tb_enabled(self.response_payload, 3, self.plastic_gain):
+            self._plastic_template = self._read_plastic_template(cfg.get("peak_context_l0_paths", all_parquets))
         guides = {}
         if (not cfg.get("peak_detection", {}).get("expected_center")
                 and (cfg.get("automatic_window") or not manual_windows)):
             context_paths = cfg.get("peak_context_l0_paths", all_parquets)
-            guide_channels = [ch for ch in range(4) if not unsupported_spectral_model(self.response_payload, ch)]
+            guide_channels = [ch for ch in range(4) if not tb_model_pending(self.response_payload, ch, self.plastic_gain)
+                              and not plastic_tb_enabled(self.response_payload, ch, self.plastic_gain)]
             guides = self._learn_peak_guides([Path(path) for path in context_paths], cfg, guide_channels)
             results["peak_context"] = str(self.layout.get_tb_l1_json("auto_peak_context.json")) if guides else None
         results["n_files"] = len(parquet_files)
@@ -231,7 +237,7 @@ class TBL1Processor:
                 json_path = self.layout.get_tb_l1_json(f"{stem}_fit_results.l1.json")
                 existing = read_json(json_path) if json_path.exists() else []
                 records = {row["channel"]: row for row in existing if isinstance(row, dict) and "channel" in row
-                           and not unsupported_spectral_model(self.response_payload, row["channel"])}
+                           and not tb_model_pending(self.response_payload, row["channel"], self.plastic_gain)}
                 fits = {}
                 used_windows.setdefault(stem, {})
                 amplitudes = df["amp"].to_numpy(dtype=float)
@@ -263,8 +269,10 @@ class TBL1Processor:
                         guide = guides.get(stem, {}).get(str(ch)) if not self._is_manual_entry(windows.get(stem, {}).get(str(ch), {})) else None
                         if guide:
                             settings.update({key: guide[key] for key in ("expected_center", "expected_tolerance")})
-                        fit_res = self._fit_channel(stem, ch, amp_data, windows, auto_window,
-                                                    settings, histogram)
+                        if plastic_tb_enabled(self.response_payload, ch, self.plastic_gain):
+                            fit_res = self._fit_plastic_gain(stem, amp_data, windows, records, histogram)
+                        else:
+                            fit_res = self._fit_channel(stem, ch, amp_data, windows, auto_window, settings, histogram)
                         if guide:
                             fit_res.peak_detection["gain_guide"] = guide
                         is_manual = self._is_manual_entry(windows.get(stem, {}).get(str(ch), {}))
@@ -291,7 +299,7 @@ class TBL1Processor:
                         results["errors"].append(failure)
                 if updated:
                     for deferred in range(4):
-                        if not unsupported_spectral_model(self.response_payload, deferred):
+                        if not tb_model_pending(self.response_payload, deferred, self.plastic_gain):
                             continue
                         empty = pending_peak_record(self.response_payload, deferred)
                         for key in ("temp", "temp_err", "bias", "bias_err"):
@@ -327,7 +335,7 @@ class TBL1Processor:
                             ax.set_title(f"CH{ch}: no confirmed window")
                             ax.set_ylabel("Counts/ADC")
                         else:
-                            label = (f"CH{ch}: Compton response, model pending" if unsupported_spectral_model(self.response_payload, ch)
+                            label = (f"CH{ch}: Compton response, model pending" if tb_model_pending(self.response_payload, ch, self.plastic_gain)
                                      else f"CH{ch}: fit failed" if ch in selected_channels else f"CH{ch}: unchanged")
                             ax.text(0.5, 0.5, label,
                                     ha="center", va="center", transform=ax.transAxes)
@@ -566,6 +574,11 @@ class TBL1Processor:
             "histogram_config": fit_res.histogram_config,
             "input_quality": input_quality,
         }
+        if fit_res.fit_mode == "empirical_gain":
+            for key in ("sigma", "sigma_err", "amplitude", "amplitude_err", "height", "fwhm", "resolution", "resolution_err"):
+                record.pop(key)
+            record.update(model="empirical_spectral_gain", model_parameters=fit_res.model_parameters,
+                          redchi=fit_res.redchi, ndf=fit_res.ndf)
         if self._native_fit:
             record.update(center_sigma_covariance=fit_res.center_sigma_covariance,
                           height_std=fit_res.height_std, redchi=fit_res.redchi, ndf=fit_res.ndf,
@@ -584,6 +597,48 @@ class TBL1Processor:
             record["quad_b"] = float(fit_res.quad_b)
             record["quad_c"] = float(fit_res.quad_c)
         return record
+
+    def _read_plastic_template(self, paths):
+        import pyarrow.parquet as pq
+
+        from ...common.tb_gain import make_reference
+
+        config = self.plastic_gain
+        stem = config["reference_stem"]
+        path = next((Path(item) for item in paths if Path(item).stem.removesuffix(".l0") == stem), None)
+        if path is None:
+            raise ValueError(f"CH3 TB 参考工况 {stem} 不在当前输入版本")
+        parquet = pq.ParquetFile(path)
+        columns = [key for key in ("channel", "amp", "crc_check") if key in parquet.schema_arrow.names]
+        frame, _ = validated_events(parquet.read(columns=columns).to_pandas())
+        return make_reference(frame.loc[frame["channel"] == 3, "amp"].to_numpy(), config["reference_window"],
+                              bin_width=config.get("bin_width", 6.), adc_max=config.get("adc_max", 14000.))
+
+    def _fit_plastic_gain(self, stem, energy, windows, records, histogram):
+        from ...common.tb_gain import fit_spectral_gain
+
+        item = windows.get(stem, {}).get("3", {})
+        window = [float(item["lo"]), float(item["hi"])] if self._is_manual_entry(item) else None
+        center = (records.get(0) or {}).get("center")
+        anchor = self.plastic_gain["peer_reference_adc"]
+        if center is None or not np.isfinite(center) or center <= 0:
+            raise ValueError("CH3 谱形配准需要同一工况的有效 CH0 L1 拟合，作为搜索初值")
+        fitted = fit_spectral_gain(energy, self._plastic_template, float(center) / anchor, window=window)
+        lo, hi, width = (histogram[key] for key in ("min", "max", "bin_width"))
+        counts, edges = np.histogram(energy, np.arange(lo, hi + width, width))
+        mids = (edges[1:] + edges[:-1]) / 2
+        return FitResult(
+            hist=counts, mids=mids, hist_smooth=counts, x_cut=fitted["x"], y_cut=fitted["observed"],
+            best_fit=fitted["best_fit"], gauss_fit=None, background_fit=fitted["background_fit"],
+            residual=fitted["observed"] - fitted["best_fit"], center=fitted["center"], center_err=fitted["center_err"],
+            sigma=0., sigma_err=0., amplitude=0., amplitude_err=0., slope=None, intercept=None,
+            exp_amplitude=None, exp_decay=None, quad_a=None, quad_b=None, quad_c=None, fwhm=0., height=0.,
+            fit_mode="empirical_gain", lo=fitted["lo"], hi=fitted["hi"], rsquared=fitted["rsquared"],
+            peak_detection={"algorithm": "spectral_alignment", "reference_stem": self.plastic_gain["reference_stem"],
+                            "observed_reference_scale": fitted["scale"], "start_scale_CH0": float(center) / anchor},
+            fit_quality=fitted["fit_quality"], histogram_config=histogram, redchi=fitted["redchi"],
+            ndf=len(fitted["x"]) - 4, model_parameters=fitted["model_parameters"],
+        )
 
     def _is_manual_entry(self, item: dict[str, Any]) -> bool:
         """判断窗口条目是否为 resource 中提供的拟合窗口。
@@ -661,7 +716,7 @@ class TBL1Processor:
         histogram counts back into artificial pulse events.
         """
         mids, hist = np.asarray(mids, dtype=float), np.asarray(hist, dtype=float)
-        if reason := unsupported_spectral_model(self.response_payload, ch):
+        if reason := tb_model_pending(self.response_payload, ch, self.plastic_gain):
             raise ValueError(reason)
         if histogram is None:
             width = float(np.median(np.diff(mids)))

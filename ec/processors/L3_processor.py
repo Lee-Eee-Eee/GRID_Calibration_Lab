@@ -159,8 +159,16 @@ class ECL3Processor:
                 try:
                     if self.analysis_contract:
                         self._fit_channel_native(ch, ch_data, ts, cfg, results)
-                    elif ch == 3 and self.response_config.get("enabled") and self.response_config.get("plastic_tb_correction") == "uncorrected":
+                    elif ch == 3 and self.response_config.get("plastic_tb_correction") == "uncorrected":
                         self._fit_plastic_high(ch, ch_data, ch_data_raw, ts, results)
+                    elif ch == 3 and self.response_config.get("plastic_tb_correction") == "gain_surface":
+                        anchors = [row for row in ch_data if row.get("fit_mode") == "compton_kn"
+                                   or row.get("deposition_anchor") is True]
+                        if not any(row.get("deposition_anchor") for row in anchors):
+                            raise ValueError("CH3 needs an independently identified low-energy photopeak to fit the full EC range")
+                        if not any(row.get("fit_mode") == "compton_kn" for row in anchors):
+                            raise ValueError("CH3 needs a high-energy Compton edge to fit the full EC range")
+                        self._fit_channel(ch, anchors, ch_data_raw, ts, e_cut, results)
                     else:
                         self._fit_channel(ch, ch_data, ch_data_raw, ts, e_cut, results)
                     results["channels_updated"].append(ch)
@@ -423,15 +431,17 @@ class ECL3Processor:
                    "residual_keV": float(error), "source_group": row["file"]}
                   for row, error in zip(edges, residual, strict=True)]
         params = _empty_channel_result(ch)
+        correction = self.response_config.get("plastic_tb_correction") or "gain_surface"
         params.update(EC_high=[0., slope, intercept], calibration_model="compton_edges_linear",
-                      energy_quantity="electron_deposited_keV", correction="uncorrected",
+                      energy_quantity="electron_deposited_keV", correction=correction,
                       energy_domain_keV=[float(energy.min()), float(energy.max())],
                       adc_domain=[float(adc.min()), float(adc.max())],
                       n_points=len(edges), n_source_spectra=len(groups), calibration_points=points,
                       rsquared=1 - float(np.sum(residual**2) / np.sum((energy - energy.mean())**2)),
                       residual_rms_keV=float(np.sqrt(np.mean(residual**2))))
         results["calibration_params"][str(ch)] = params
-        results["warnings"].append(f"CH{ch}: high-energy Compton calibration uses uncorrected ADC; no low-energy or resolution model is published")
+        if correction == "uncorrected":
+            results["warnings"].append(f"CH{ch}: high-energy Compton calibration uses uncorrected ADC")
         figure = self.layout.get_ec_l3_figure(f"{ts}_{self.payload_name}_ecfit_ch{ch}.l3.png")
         self._plot_ec_fit(ch, edges, ch_data_raw, fit, 0., figure)
         results["output_figures"].append(figure.name)
@@ -445,6 +455,9 @@ class ECL3Processor:
         energies = np.array([d["E"] for d in ch_data], dtype=float)
         centers = np.array([d["center"] for d in ch_data], dtype=float)
         center_errs = self._effective_errors(ch_data, "center_err", results)
+        edge_groups = Counter(row["file"] for row in ch_data if row.get("fit_mode") == "compton_kn")
+        if edge_groups:
+            center_errs *= np.sqrt([edge_groups.get(row["file"], 1) for row in ch_data])
         resolution_errs = self._effective_errors(ch_data, "resolution_err", results)
         sources = [d["source"] for d in ch_data]
 
@@ -502,10 +515,15 @@ class ECL3Processor:
             ch_result["rsquared"] = 1 - float(np.sum((energies - predicted)**2)) / total if total > 0 else None
             ch_result["n_points"] = len(ch_data)
             ch_result["energy_quantity"] = "electron_deposited_keV" if any(row.get("fit_mode") == "compton_kn" for row in ch_data) else "photon_keV"
+            if edge_groups:
+                ch_result.update(calibration_model="deposited_energy", correction="gain_surface",
+                                 adc_domain=[float(min(centers)), float(max(centers))],
+                                 energy_domain_keV=[float(min(energies)), float(max(energies))])
             ch_result["calibration_points"] = [
                 {"energy_keV": float(row["E"]), "center_ADC": float(row["center"]),
                  "center_std_ADC": float(row["center_err"]), "point_id": self._point_id(row),
-                 "gamma_energy_keV": row.get("gamma_energy_keV")}
+                 "gamma_energy_keV": row.get("gamma_energy_keV"), "feature": row.get("feature", "photopeak"),
+                 "residual_keV": float(row["E"] - np.polyval(ch_result["EC_low"], row["center"]))}
                 for row in ch_data
             ]
         results["calibration_params"][str(ch)] = ch_result
@@ -563,7 +581,7 @@ class ECL3Processor:
                         continue
                     rows.append({
                         "E": _number(rec.get("E")),
-                        **{key: rec[key] for key in ("gamma_energy_keV", "edge_energy_keV", "fit_mode") if key in rec},
+                        **{key: rec[key] for key in ("gamma_energy_keV", "edge_energy_keV", "fit_mode", "feature", "deposition_anchor") if key in rec},
                         "center": _number(rec.get("center")),
                         "center_err": _number(rec.get("center_err")),
                         "sigma": _number(rec.get("sigma")),

@@ -222,6 +222,7 @@ class ECInspector:
         split = float(summary.get("energy_split", 49.0))
         native_model = summary.get("analysis_contract") == "cali_proc@0.5"
         plastic_model = (params or {}).get("calibration_model") == "compton_edges_linear"
+        deposited_model = (params or {}).get("calibration_model") == "deposited_energy"
         split_high = float(summary.get("energy_split_high") or split)
         manifests = self._files(payload, product_root, "EC_L3", "json", "L3_manifest.json")
         manifest = read_json(manifests[-1]) if manifests else {}
@@ -232,7 +233,7 @@ class ECInspector:
             kept = [row for row in kept if
                     (row["E"] < split and (params or {}).get("EC_low")) or
                     (row["E"] >= split_high and (params or {}).get("EC_high"))]
-        elif plastic_model:
+        elif plastic_model or deposited_model:
             modeled = {point["point_id"] for point in params["calibration_points"]}
             kept = [row for row in kept if row["id"] in modeled]
         kept_ids = {row["id"] for row in kept}
@@ -249,14 +250,16 @@ class ECInspector:
                 if native_model and row["quality_pass"] and (row["E"] < split or row["E"] >= split_high) and (params or {}).get("EC_low" if row["E"] < split else "EC_high") else
                 float(np.polyval(coefficients, row["center"]))
                 if not native_model and coefficients and row["quality_pass"]
-                and (not plastic_model or row.get("fit_mode") == "compton_kn") else None
+                and (not plastic_model or row.get("fit_mode") == "compton_kn")
+                and (not deposited_model or row.get("deposition_anchor") is True
+                     or row.get("fit_mode") == "compton_kn") else None
             )
             row["residual_keV"] = (
                 row["E"] - row["predicted_energy"] if row["predicted_energy"] is not None else None
             )
         curve = {"x": [], "y": []}
         resolution_curve = {"x": [], "y": []}
-        numeric = kept if plastic_model else [row for row in rows if row["quality_pass"]]
+        numeric = kept if plastic_model or deposited_model else [row for row in rows if row["quality_pass"]]
         if numeric and (coefficients or native_model and (params or {}).get("EC_high")):
             if native_model:
                 # The low-energy polynomial can turn back below the split when
@@ -311,7 +314,7 @@ class ECInspector:
                     "n_excluded": sum(row["excluded"] for row in rows),
                     "rmse_keV": np.sqrt(np.mean(np.square(residuals))) if residuals else None,
                 },
-                "model_direction": "Electron deposited energy from uncorrected ADC; high-energy linear fit"
+                "model_direction": f"Electron deposited energy from {'uncorrected' if params.get('correction') == 'uncorrected' else 'TB-corrected'} ADC; high-energy linear fit"
                                    if plastic_model else "E(ADC); separate low/high ODR fits" if native_model else
                                    "E(ADC); existing processor uses shared low/high coefficients",
             }

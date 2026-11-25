@@ -30,10 +30,12 @@ class ECL1Processor:
     REF_BIAS = 28.5
 
     def __init__(self, payload_name: str, product_root: Path, *, response_payload: str | None = None, response_config: dict | None = None,
-                 analysis_contract: str | None = None, analysis_config: dict | None = None):
+                 analysis_contract: str | None = None, analysis_config: dict | None = None,
+                 processing_profile_sha256: str | None = None):
         self.payload_name = payload_name
         self.response_payload = response_payload or payload_name
         self.response_config = response_config or {}
+        self.processing_profile_sha256 = processing_profile_sha256
         self.uncorrected_channels = (
             (3,) if compton_enabled(self.response_payload, 3, self.response_config)
             and self.response_config.get("plastic_tb_correction") == "uncorrected" else ()
@@ -276,8 +278,7 @@ class ECL1Processor:
         frame.attrs["native_conditions"] = conditions
         return frame
 
-    @staticmethod
-    def _l0_acquisition(path: Path) -> dict[str, Any]:
+    def _l0_acquisition(self, path: Path) -> dict[str, Any]:
         """Keep the exact decoder revision and L0 input behind corrected data."""
         digest = hashlib.sha256()
         with path.open("rb") as handle:
@@ -286,6 +287,7 @@ class ECL1Processor:
         return {
             **read_parquet_metadata(path, "acquisition"),
             "l0_file": path.name, "l0_sha256": digest.hexdigest(),
+            **({"processing_profile_sha256": self.processing_profile_sha256} if self.processing_profile_sha256 else {}),
         }
 
     def _load_tb_params(self, tb_l2_json_path: Path) -> dict[int, dict[str, float]]:
@@ -353,7 +355,9 @@ class ECL1Processor:
                 continue
             params = tb_params[ch]
             current_gain = self._gain_temp_bias_model(temp_arr[mask], bias_arr[mask], params)
-            if self.analysis_contract and (not np.isfinite(current_gain).all() or np.any(current_gain <= 0)):
+            if (self.analysis_contract or (ch == 3 and self.response_config.get("plastic_tb_correction") == "gain_surface")) and (
+                not np.isfinite(current_gain).all() or np.any(current_gain <= 0)
+            ):
                 raise ValueError(f"CH{ch}: TB response is non-finite or non-positive at measured conditions")
             current_gain = np.maximum(current_gain, 1e-12)
             ref_gain = self._gain_temp_bias_model(

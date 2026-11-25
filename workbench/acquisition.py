@@ -298,15 +298,36 @@ def validate_profile(profile: dict) -> dict:
                 raise ValueError("plastic_compton 仅适用于物理 CH3")
             if "compton_min_gamma_keV" in plastic:
                 plastic["compton_min_gamma_keV"] = _number(plastic["compton_min_gamma_keV"], "康普顿模型最低 γ 能量", positive=True)
-            if plastic.get("plastic_tb_correction") not in (None, "uncorrected"):
-                raise ValueError("plastic_tb_correction 仅支持 uncorrected 或省略")
+            if plastic.get("plastic_tb_correction") not in (None, "uncorrected", "gain_surface"):
+                raise ValueError("plastic_tb_correction 须为 uncorrected 或 gain_surface")
+            anchors = plastic.get("xray_anchor_raw_adc", {})
+            if not isinstance(anchors, dict):
+                raise ValueError("xray_anchor_raw_adc 须为能量到原始 ADC 的映射")
+            if anchors:
+                plastic["xray_anchor_raw_adc"] = {f"{_number(key, 'X 射线能量', positive=True):g}":
+                                                 _number(value, "X 射线参考 ADC", positive=True)
+                                                 for key, value in anchors.items()}
             mapping = plastic.get("source_backgrounds", {})
             if not isinstance(mapping, dict) or any(
-                not re.fullmatch(r"src_(?!bkg_)[A-Za-z0-9_.-]+", key)
+                not isinstance(key, str) or not re.fullmatch(r"src_(?!bkg_)[A-Za-z0-9_.-]+", key)
                 or not isinstance(value, str) or not re.fullmatch(r"src_bkg_[A-Za-z0-9_.-]+", value)
                 for key, value in mapping.items()
             ):
                 raise ValueError("source_backgrounds 须为采集源 stem 到本底 stem 的映射")
+        gain = normalized["fitting"].get("plastic_tb_gain")
+        if gain is not None:
+            if not isinstance(gain, dict) or gain.get("method") != "spectral_alignment":
+                raise ValueError("plastic_tb_gain 须使用 spectral_alignment")
+            gain["reference_stem"] = _name(gain.get("reference_stem"), "CH3 TB 参考工况")
+            gain["peer_reference_adc"] = _number(gain.get("peer_reference_adc"), "CH0 参考峰位 ADC", positive=True)
+            if gain.get("objective", "equal_relative_gain") not in ("equal_relative_gain", "minimax_relative"):
+                raise ValueError("CH3 TB 曲面目标须为 equal_relative_gain 或 minimax_relative")
+            window = gain.get("reference_window")
+            if not isinstance(window, list) or len(window) != 2:
+                raise ValueError("CH3 TB reference_window 须含两个边界")
+            gain["reference_window"] = [_number(value, "reference_window", positive=True) for value in window]
+            if gain["reference_window"][0] >= gain["reference_window"][1]:
+                raise ValueError("CH3 TB reference_window 上限须大于下限")
     conditions = parser.get("conditions")
     if not isinstance(conditions, dict) or conditions.get("mode") not in (
         "hk",

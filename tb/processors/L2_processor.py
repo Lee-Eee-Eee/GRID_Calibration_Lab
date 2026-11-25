@@ -11,7 +11,7 @@ from scipy.optimize import curve_fit
 
 from ...common.cali_contract import CONTRACT, publish_l2
 from ...common.fit_policy import finite_number, quality_warnings, usable_peak
-from ...common.spectral_models import unsupported_spectral_model
+from ...common.spectral_models import plastic_tb_enabled, tb_model_pending
 from ...common.utils import DataLayout, get_timestamp, read_json, read_parquet_metadata, write_json
 
 
@@ -52,12 +52,13 @@ class TBL2Processor:
     MIN_RSQUARED = 0.5
 
     def __init__(self, payload_name: str, product_root: Path, *, response_payload: str | None = None,
-                 analysis_contract: str | None = None, config: dict | None = None):
+                 analysis_contract: str | None = None, config: dict | None = None, plastic_gain: dict | None = None):
         self.payload_name = payload_name
         self.response_payload = response_payload or payload_name
         self.layout = DataLayout(product_root, payload_name)
         self.analysis_contract = analysis_contract
         self.config = config or {}
+        self.plastic_gain = plastic_gain or {}
 
     def process(
         self,
@@ -116,7 +117,7 @@ class TBL2Processor:
             previous, previous_source = self._previous_models() if fit_channels is not None else ({}, None)
 
             for ch in range(4):
-                if unsupported_spectral_model(self.response_payload, ch):
+                if tb_model_pending(self.response_payload, ch, self.plastic_gain):
                     params_list.append(None)
                     continue
                 ch_data = [d for d in fit_data if d["channel"] == ch]
@@ -135,7 +136,12 @@ class TBL2Processor:
                     params_list.append(None)
                     continue
 
-                params = self._fit_surface(ch_data)
+                if plastic_tb_enabled(self.response_payload, ch, self.plastic_gain):
+                    from ...common.tb_gain import fit_gain_surface
+
+                    params = fit_gain_surface(ch_data, objective=self.plastic_gain.get("objective", "equal_relative_gain"))
+                else:
+                    params = self._fit_surface(ch_data)
                 results["included_points"].extend(
                     f"{self.payload_name}:{row['file']}:{ch}" for row in ch_data
                 )
@@ -275,7 +281,7 @@ class TBL2Processor:
             per_ch_tv: Dict[int, Dict[str, float]] = {}
             for rec in channel_records:
                 ch = int(rec.get("channel", -1))
-                if unsupported_spectral_model(self.response_payload, ch):
+                if tb_model_pending(self.response_payload, ch, self.plastic_gain):
                     continue
                 if ch < 0:
                     continue
@@ -293,7 +299,7 @@ class TBL2Processor:
                     temps = meta.get("temp", []) if isinstance(meta, dict) else []
                     biases = meta.get("bias", []) if isinstance(meta, dict) else []
                     for ch in range(4):
-                        if unsupported_spectral_model(self.response_payload, ch):
+                        if tb_model_pending(self.response_payload, ch, self.plastic_gain):
                             continue
                         t = temps[ch] if ch < len(temps) else float("nan")
                         b = biases[ch] if ch < len(biases) else float("nan")
@@ -307,7 +313,7 @@ class TBL2Processor:
                 ch = int(rec.get("channel", -1))
                 if ch not in per_ch_tv:
                     continue
-                if unsupported_spectral_model(self.response_payload, ch):
+                if tb_model_pending(self.response_payload, ch, self.plastic_gain):
                     continue
                 if not usable_peak(rec):
                     continue

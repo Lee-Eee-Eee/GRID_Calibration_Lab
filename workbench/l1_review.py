@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 
 from ..common.fit_policy import quality_warnings
-from ..common.spectral_models import detector_identity, unsupported_spectral_model
+from ..common.spectral_models import detector_identity, tb_model_pending
 from ..common.utils import read_parquet_metadata
 
 
@@ -37,6 +37,8 @@ def overview(workbench, run_id):
     payload, root = state["payload"], workbench.root(run_id)
     response_payload = detector_identity(payload, state.get("dataset"), state.get("acquisition_preset"))
     adapter = workbench.adapter_for(state)
+    profile = getattr(adapter, "acquisition", None) or {}
+    gain_config = profile.get("fitting", {}).get("plastic_tb_gain", {})
     l0 = adapter.tb_files(payload, root / "products")
     records = {}
     for directory in (
@@ -104,7 +106,7 @@ def overview(workbench, run_id):
                 for key, value in conditions.items():
                     if value is None:
                         conditions[key] = _condition(metadata, key, channel)
-            reason = unsupported_spectral_model(response_payload, channel)
+            reason = tb_model_pending(response_payload, channel, gain_config)
             if reason:
                 record, quality, status, attempt = {}, {}, "model_pending", {}
                 error = None

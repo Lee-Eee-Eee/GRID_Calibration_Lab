@@ -19,7 +19,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from ..common.fit_policy import usable_peak
-from ..common.spectral_models import detector_identity, photopeak_channels, unsupported_spectral_model
+from ..common.spectral_models import detector_identity, photopeak_channels, tb_channels, tb_model_pending, unsupported_spectral_model
 from .acquisition_store import freeze_profile, load_profile, prepare_profile, presets, profile_digest
 from .artifacts import preview as preview_artifact
 from .compute import ComputeAdapter
@@ -65,6 +65,12 @@ def _response_config(state):
         return {}
     profile = load_profile(state["acquisition"]) if state.get("acquisition") else {}
     return profile.get("fitting", {}).get("plastic_compton", {})
+
+
+def _tb_config(state):
+    if str(_response_payload(state)).upper() not in ("10B", "11B") or not state.get("acquisition"):
+        return {}
+    return load_profile(state["acquisition"]).get("fitting", {}).get("plastic_tb_gain", {})
 
 
 def now():
@@ -753,8 +759,8 @@ class Workbench(LayerInputRouting):
         if selected_preset:
             adapter = ComputeAdapter(self.workspace, dataset, selected_preset["profile"])
             inventory = adapter.inventory(payload)
-        required_channels = photopeak_channels(detector_identity(
-            payload, dataset, selected_preset["reference"] if selected_preset else None))
+        required_channels = tb_channels(detector_identity(
+            payload, dataset, selected_preset["reference"] if selected_preset else None), adapter.plastic_tb_config())
         run_id = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:12]
         root = self.runs / run_id
         root.mkdir()
@@ -1048,7 +1054,7 @@ class Workbench(LayerInputRouting):
                 continue
         for path, origin in candidates:
             try:
-                package = tb_package(path, origin, required_channels=photopeak_channels(_response_payload(state)))
+                package = tb_package(path, origin, required_channels=tb_channels(_response_payload(state), _tb_config(state)))
                 if selected and digest(path) == selected["sha256"] and str(path) == selected["path"]:
                     package = {**package, **selected}
                 package["selected"] = bool(selected and package["id"] == selected.get("id"))
@@ -1070,7 +1076,7 @@ class Workbench(LayerInputRouting):
             if any(job["status"] in ("queued", "running") for job in state["jobs"]):
                 raise ValueError("计算进行中，请等待完成后再切换 TB 依赖")
             package = (
-                tb_package(Path(path), "external", required_channels=photopeak_channels(_response_payload(state)))
+                tb_package(Path(path), "external", required_channels=tb_channels(_response_payload(state), _tb_config(state)))
                 if path
                 else next(
                     (item for item in self.tb_versions(run_id)["versions"] if item["id"] == version_id), None
@@ -1209,7 +1215,7 @@ class Workbench(LayerInputRouting):
             if layer == "TB_L2" and "TB_L1" in state["dirty_layers"] and not bound_data:
                 unresolved = set(state.get("pending_windows", [])) - set(state["config"].get("excluded", []))
                 unresolved = {point for point in unresolved
-                              if not unsupported_spectral_model(_response_payload(state), int(point.rsplit(":", 1)[1]))}
+                              if not tb_model_pending(_response_payload(state), int(point.rsplit(":", 1)[1]), _tb_config(state))}
                 unresolved.difference_update(state.get("tb_l1_failures", {}))
                 if unresolved or not (state.get("tb_l1_failures") or state["config"].get("excluded")):
                     raise ValueError("窗口修订尚未拟合，请先执行 TB L1")
@@ -1330,8 +1336,8 @@ class Workbench(LayerInputRouting):
                 pending = state.get("dirty_scopes", {}).get(layer) or {}
                 required_channels = pending.get("channels")
                 if required_channels is None:
-                    required_channels = photopeak_channels(_response_payload(state),
-                                                          _response_config(state) if layer == "EC_L3" else None)
+                    required_channels = (photopeak_channels(_response_payload(state), _response_config(state))
+                                         if layer == "EC_L3" else tb_channels(_response_payload(state), _tb_config(state)))
                 config["fit_channels"] = sorted(set(config["fit_channels"]) | set(required_channels))
             if layer == "EC_L2" and state.get("pending_ec_l0"):
                 pending = state["pending_ec_l0"]
@@ -1392,11 +1398,11 @@ class Workbench(LayerInputRouting):
         completed = set(state.get("acquisition_products", {}).get("TB_L1", []))
         coverage = state.get("acquisition_l1_channels", {})
         rows = (state.get("inventory", {}).get("raw", {}).get("reading_preview") or {}).get("rows", [])
+        channels = tb_channels(_response_payload(state), _tb_config(state))
         return {
             f"{state['payload']}:{row['stem']}:{channel}"
             for row in rows if row["kind"] == "tb"
-            for channel in range(4)
-            if not unsupported_spectral_model(_response_payload(state), channel)
+            for channel in channels
             if channel not in coverage.get(row["stem"], [0, 1, 2, 3] if row["stem"] in completed else [])
             and f"{state['payload']}:{row['stem']}:{channel}" not in excluded
         }
@@ -1406,7 +1412,7 @@ class Workbench(LayerInputRouting):
         result = job.get("result", {})
         processor = result.get("processor", {})
         requested_channels = [ch for ch in job["config"].get("fit_channels", [0, 1, 2, 3])
-                              if not unsupported_spectral_model(_response_payload(state), ch)]
+                              if not tb_model_pending(_response_payload(state), ch, _tb_config(state))]
         stems = job["config"].get("only") or result.get("scope", {}).get("only")
         if stems is None:
             if job.get("scope") == "representative":
@@ -1435,7 +1441,7 @@ class Workbench(LayerInputRouting):
         failures = {point: error for point, error in failures.items() if point not in succeeded}
         latest = state.setdefault("tb_l1_failures", {})
         for point in list(latest):
-            if unsupported_spectral_model(_response_payload(state), int(point.rsplit(":", 1)[1])):
+            if tb_model_pending(_response_payload(state), int(point.rsplit(":", 1)[1]), _tb_config(state)):
                 latest.pop(point)
         for point in succeeded:
             latest.pop(point, None)
@@ -1643,7 +1649,7 @@ class Workbench(LayerInputRouting):
                     }.get(layer)
                     completed = set(state.setdefault("acquisition_products", {}).get(layer, []))
                     if layer == "TB_L1":
-                        supported = {ch for ch in range(4) if not unsupported_spectral_model(_response_payload(state), ch)}
+                        supported = {ch for ch in range(4) if not tb_model_pending(_response_payload(state), ch, _tb_config(state))}
                         channel_coverage = state.setdefault("acquisition_l1_channels", {})
                         # Existing fully completed stems predate channel-level
                         # reruns and already belong to this reading revision.
@@ -2068,10 +2074,12 @@ class Workbench(LayerInputRouting):
         products = self._products_for_layer(state, layer, channel)
         result = ECInspector(adapter).overview(state["payload"], products, channel,
                                                points=self._ec_points(state, channel, adapter, products))
+        deposited_model = (result.get("params") or {}).get("calibration_model") == "deposited_energy"
         for point in result["points"]:
             point["actual_used"] = point.get("used", False)
             point["excluded"] = point["id"] in state["config"].get("ec_excluded", [])
-            point["draft_used"] = point.get("quality_pass", False) and not point["excluded"]
+            eligible = not deposited_model or point.get("deposition_anchor") is True or point.get("fit_mode") == "compton_kn"
+            point["draft_used"] = eligible and point.get("quality_pass", False) and not point["excluded"]
             point["used"] = point["actual_used"] and not point["excluded"]
             point["draft_window"] = state["config"].get("ec_windows", {}).get(point["id"]) or point.get("draft_window")
         result["baseline"] = ECInspector(adapter).overview(
@@ -2212,6 +2220,7 @@ class Workbench(LayerInputRouting):
         state.update(
             analysis_contract=(adapter.acquisition or {}).get("analysis_contract"),
             spectral_models={"plastic_compton": adapter.response_config().get("enabled") is True,
+                             "plastic_tb_gain": adapter.plastic_tb_config().get("method") == "spectral_alignment",
                              "plastic_tb_correction": adapter.response_config().get("plastic_tb_correction")},
             contract_stages={name: {**stages[internal], "processor_operation": internal}
                              for name, internal in CONTRACT_LAYERS.items()}

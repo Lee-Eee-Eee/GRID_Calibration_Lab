@@ -1224,6 +1224,37 @@ test('editing a Compton window updates the original gamma line in the source dra
   assert.equal(ui.run('state.ecPeakDraft.lines[0].energy_keV'), 661.657);
 });
 
+test('plastic TB gain has its own opt-in and shows template coordinates without Gaussian widths', async () => {
+  const ui = controller();
+  ui.run(`
+    state.run.payload='10B';state.run.spectral_models={plastic_tb_gain:true,plastic_compton:false};
+    state.layer='TB_L1';state.channel=3;
+    const point={id:'10B:reference:3',stem:'reference',channel:3};
+    highlightSelectedPoint=async()=>{};renderL1Workspace=()=>{};renderCurrentStatus=()=>{};
+    api=async()=>({x:[300,500,700],y:[15,12,3],histogram_config:{min:0,max:1000,bin_width:4},
+      fit:{center:500.,center_err:1.,fit_mode:'empirical_gain',model:'empirical_spectral_gain',
+           window_lo:300,window_hi:700,rsquared:.99,peak_detection:{candidates:[{center:500}]}},
+      curve:{x:[300,500,700],y:[14,13,4]}});
+    globalThis.Plotly=window.Plotly={purge:()=>{},react:async(chart,traces)=>{chart.data=traces;},relayout:async()=>{}};
+    const detailFitIcon=$('detail-fit-icon');detailFitIcon.parentElement=$('detail-fit-legend');
+    document.querySelector=selector=>selector==='.spectrum-legend .legend-line.fit'?detailFitIcon:null;
+    setBusy=productionSetBusy;
+  `);
+  await ui.run('selectPoint(point)');
+  assert.equal(ui.element('fit-spectrum').disabled, false);
+  assert.equal(ui.run('supportedFitChannels().join()'), '0,1,2,3');
+  assert.equal(ui.element('l1-fit-all-channels').textContent, '拟合此文件 · 四通道');
+  assert.equal(ui.element('fitted-spectrum-label').textContent, '参考谱形缩放');
+  assert.equal(ui.element('detail-fit-legend').children[1].textContent, '谱形拟合');
+  assert.equal(ui.element('peak-diagnostics').hidden, true);
+  assert.equal(ui.run(`$('surface-chart').data[1].name`), '参考谱形缩放');
+  assert.deepEqual(JSON.parse(ui.run(`JSON.stringify($('spectrum-params').children.map(item=>item.children[0].textContent))`)), ['谱形基准 / ADC', 'R²', '拟合模型']);
+  assert.equal(ui.run(`$('spectrum-params').children[2].children[1].textContent`), '经验谱形增益');
+  ui.run(`state.layer='EC_L2';setBusy(false);`);
+  assert.equal(ui.element('fit-spectrum').disabled, true);
+  assert.equal(ui.run('supportedFitChannels().join()'), '0,1,2');
+});
+
 test('renaming an output payload retains the detector response from its preset or dataset', async () => {
   for (const identity of [
     {dataset:{profile:'10B',source_payload:'10B'}},
@@ -1793,6 +1824,71 @@ test('native EC residuals use their energy band and never replace an unavailable
   const residual=JSON.parse(ui.run('JSON.stringify(residualPlots[1].traces[0].y)'))[0];
   assert.ok(Math.abs(residual)<.1);
   assert.ok(residual<0);
+});
+
+test('plastic TB diagnostics display fitted and leave-one-out maximum error independently', () => {
+  const ui = controller();
+  ui.run(`state.run.payload='11B';state.run.spectral_models={plastic_tb_gain:true};
+    state.layer='TB_L2';state.channel=3;state.surface={params:{},points:[],
+      diagnostics:{max_abs_percent:3.812,loo_max_abs_percent:5.024}};renderParams();`);
+  const diagnostics = ui.element('fit-diagnostics').children;
+  assert.equal(diagnostics.at(-2).textContent, '最大拟合偏差');
+  assert.equal(diagnostics.at(-2).children[0].textContent, '3.812%');
+  assert.equal(diagnostics.at(-1).textContent, '留一最大偏差');
+  assert.equal(diagnostics.at(-1).children[0].textContent, '5.024%');
+  ui.run(`state.surface.diagnostics.loo_max_abs_percent=null;renderParams();`);
+  assert.equal(ui.element('fit-diagnostics').children.at(-1).children[0].textContent, '—');
+});
+
+test('a corrected mixed EC calibration shares one deposited-energy chart for photopeaks and Compton edges', async () => {
+  const ui = controller();
+  ui.run(`state.layer='EC_L3';state.channel=3;state.run.payload='11B';
+    state.run.spectral_models={plastic_compton:true,plastic_tb_gain:true,plastic_tb_correction:'gain_surface'};
+    const points=[{id:'low',E:25.,center:120.,used:true,feature:'photopeak'},
+      {id:'am',E:59.5409,center:298.,used:true,feature:'photopeak'},
+      {id:'cs',E:477.334,center:2700.,used:true,feature:'compton_edge',gamma_energy_keV:661.657,fit_mode:'compton_kn'}];
+    state.ecOverview={points,params:{EC_low:[0,.18,2],EC_high:[0,.18,2],
+      calibration_model:'deposited_energy',energy_quantity:'electron_deposited_keV',correction:'gain_surface',
+      rsquared:.9941,calibration_points:points}};
+    $('ec-detail-mode').value='residual';let plots=[];
+    Plotly={react:async(chart,traces,layout)=>plots.push({traces,layout})};`);
+  await ui.run('renderEcOverview()');
+  assert.equal(ui.run('plots[0].layout.xaxis.title.text'), '校正 ADC');
+  assert.equal(ui.run('plots[0].layout.yaxis.title.text'), '沉积能量 / keV');
+  assert.equal(ui.element('surface-caption').textContent, '光电峰 2 · 康普顿边 1 · R² 0.9941');
+  assert.deepEqual(JSON.parse(ui.run('JSON.stringify(plots[0].traces[0].y)')), [25., 59.5409, 477.334]);
+  assert.equal(ui.run(`$('parameter-table').children[0].rows.some(row=>row.children[0].textContent==='calibration_points')`), false);
+  ui.run(`state.ecOverview.params.correction='uncorrected';`);
+  await ui.run('renderEcOverview()');
+  assert.equal(ui.run('plots[2].layout.xaxis.title.text'), '原始 ADC');
+  assert.match(ui.element('surface-caption').textContent, /未作温偏校正$/);
+});
+
+test('deposited-energy calibration does not promote draft candidates into saved anchors or residuals', async () => {
+  const ui = controller();
+  ui.run(`state.layer='EC_L3';state.channel=3;state.run.payload='10B';
+    const fitted={id:'fitted',E:25,center:120,used:true,actual_used:true,draft_used:true,residual_percent:.5};
+    const candidate={id:'candidate',E:100,center:40,used:false,actual_used:false,draft_used:true,residual_percent:-80};
+    const unvalidated={id:'unvalidated',E:110,center:60,used:true,actual_used:true,draft_used:true,residual_percent:-70};
+    const excluded={id:'excluded',E:477,center:2200,used:false,actual_used:true,draft_used:false,excluded:true,residual_percent:1.};
+    state.ecOverview={points:[fitted,candidate,unvalidated,excluded],
+      params:{calibration_model:'deposited_energy',correction:'gain_surface',rsquared:.99,
+        calibration_points:[{point_id:'fitted',feature:'photopeak'},{point_id:'excluded',feature:'compton_edge'}]}};
+    $('ec-detail-mode').value='residual';renderEcParams=()=>{};
+    let plots=[];Plotly={react:async(chart,traces,layout)=>plots.push({traces,layout})};`);
+  await ui.run('renderEcOverview()');
+  assert.equal(ui.element('point-count').textContent, '1 / 4 参与 L3');
+  assert.equal(ui.run('plots[0].traces[0].marker.color[0]'), ui.run('chartColors.blue'));
+  assert.equal(ui.run('plots[0].traces[0].marker.color[1]'), ui.run('chartColors.muted'));
+  assert.equal(ui.run('plots[0].traces[0].marker.color[2]'), ui.run('chartColors.muted'));
+  assert.equal(ui.run('plots[0].traces[0].marker.color[3]'), ui.run('chartColors.excluded'));
+  assert.match(ui.run('plots[0].traces[0].text[1]'), /候选点 · 未参与刻度/);
+  assert.deepEqual(JSON.parse(ui.run('JSON.stringify(plots[1].traces[0].customdata)')), ['fitted']);
+  assert.deepEqual(JSON.parse(ui.run('JSON.stringify(plots[1].traces[0].y)')), [.5]);
+  ui.run(`state.run.config.ec_excluded=['fitted'];`);
+  await ui.run('renderEcOverview()');
+  assert.equal(ui.element('point-count').textContent, '0 / 4 参与 L3');
+  assert.equal(ui.run('plots[3].traces[0].customdata.length'), 0);
 });
 
 test('native xray workflow schedules the next acquisition slot as the same-channel background', () => {

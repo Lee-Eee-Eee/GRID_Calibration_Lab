@@ -130,6 +130,7 @@ class ECL2Processor:
         src_re = re.compile(r"^src_(?P<name>.+)_(?P<min>\d+(?:\.\d+)?)m_corr\.l1\.parquet$")
         bkg_re = re.compile(r"^src_bkg_(?P<min>\d+(?:\.\d+)?)m_corr\.l1\.parquet$")
         configured_sources = self.response_config.get("enabled") is True
+        full_plastic_ec = configured_sources and self.response_config.get("plastic_tb_correction") == "gain_surface"
         def is_background(path):
             return bool(bkg_re.fullmatch(path.name)) or bool((self.analysis_contract or configured_sources) and path.name.startswith("src_bkg_"))
 
@@ -228,7 +229,10 @@ class ECL2Processor:
                     if len(parts) == 2:
                         energy_key = parts[0]
                         ch = int(parts[1])
-                        physical = df[df["channel"] == ch].copy() if self.analysis_contract else df
+                        physical = df[df["channel"] == ch].copy() if (
+                            self.analysis_contract or full_plastic_ec
+                            or compton_enabled(self.response_payload, ch, self.response_config)
+                        ) else df
                         if len(physical) >= 10:
                             temp_val = float(physical["temp"].mean()) if "temp" in physical.columns else float("nan")
                             temp_err = float(physical["temp"].std()) if "temp" in physical.columns else 0.0
@@ -312,6 +316,8 @@ class ECL2Processor:
                     temp_err = signal.get("temp_err", 0.0)
                     bias_val = signal.get("bias", float("nan"))
                     bias_err = signal.get("bias_err", 0.0)
+                    plastic_channel = compton_enabled(self.response_payload, ch, self.response_config)
+                    paired_xray = plastic_channel or full_plastic_ec
 
                     background_file = bkg_file_global
                     if data_type == "src":
@@ -332,6 +338,15 @@ class ECL2Processor:
                         else:
                             bkg_df_ch = bkg_df_global[bkg_df_global["channel"] == ch].copy()
                         bkg_ch = ch
+                    elif paired_xray and not self.analysis_contract:
+                        # Each X-ray acquisition records all channels. Subtract the same
+                        # detector from the next illumination slot at this energy.
+                        bkg_ch = (ch + 1) % 4
+                        if bkg_ch not in ch_map:
+                            raise ValueError(f"CH{ch}: missing X-ray background acquisition slot CH{bkg_ch}")
+                        bkg_df_ch = ch_map[bkg_ch]["full_df"].loc[lambda data: data["channel"] == ch].copy()
+                        if min(len(signal["df"]), len(bkg_df_ch)) < 10:
+                            raise ValueError(f"CH{ch}: too few same-channel events for X-ray signal or background")
                     else:
                         bkg_df_ch = None
                         bkg_ch, bkg = self._choose_background_channel(ch, ch_map, bin_width)
@@ -345,8 +360,11 @@ class ECL2Processor:
                     prev_energy: float | None = None
                     compton_fits = {}
                     for peak_E in peaks_to_fit:
-                        compton = (data_type == "src" and compton_enabled(self.response_payload, ch, self.response_config)
+                        compton = (data_type == "src" and plastic_channel
                                    and float(peak_E) >= float(self.response_config.get("compton_min_gamma_keV", 200)))
+                        low_anchor = self.response_config.get("xray_anchor_raw_adc", {}).get(f"{float(peak_E):g}") if (
+                            data_type == "x" and plastic_channel
+                        ) else None
                         payload_line = next((line for line in source_lines
                                              if np.isclose(line["energy_keV"], float(peak_E), rtol=1e-10, atol=1e-8)),
                                             configured_analysis if data_type == "x" else {})
@@ -392,6 +410,12 @@ class ECL2Processor:
                             peak_window = [center_guess - half_span, center_guess + half_span]
                             window_source = "energy_ratio"
                         detection_config = dict(cfg.get("peak_detection") or {})
+                        if low_anchor is not None:
+                            frame = signal["df"]
+                            positive = frame["amp"].gt(0)
+                            factor = float((frame.loc[positive, "amp_corr"] / frame.loc[positive, "amp"]).median())
+                            detection_config.update(expected_center=float(low_anchor) * factor,
+                                                    expected_tolerance=.2, infer_noise=False)
                         if self.analysis_contract:
                             detection_config["background_model"] = payload_line.get("background", configured_analysis.get("background", "lin"))
                             anchors = payload_line.get("center_anchor", [None] * 4)
@@ -446,7 +470,7 @@ class ECL2Processor:
                                     signal_df=signal["df"],
                                     background_df=bkg_df_ch if bkg_df_ch is not None else signal["df"].iloc[0:0],
                                     channel=ch,
-                                    background_channel=ch if self.analysis_contract else bkg_ch,
+                                    background_channel=ch if self.analysis_contract or paired_xray else bkg_ch,
                                     bin_width=bin_width,
                                     forced_window=peak_window,
                                     forced_peak_energy=peak_E,
@@ -460,6 +484,14 @@ class ECL2Processor:
                                 prev_center = float(fit["center"])
                                 prev_energy = float(peak_E)
                         except Exception as exc:
+                            if (data_type == "x" and plastic_channel and low_anchor is None
+                                    and only_point is None and manual_override is None):
+                                records.append({"channel": ch, "E": float(peak_E), "source": data_type,
+                                                "fit_performed": False, "fit_status": "not_fitted",
+                                                "fit_quality": {"warnings": [str(exc)], "status": "not_fitted"},
+                                                "background_channel": ch, "background_slot": bkg_ch,
+                                                "signal_file": signal["parquet"], "background_file": ch_map[bkg_ch]["parquet"]})
+                                continue
                             print(f"⚠ EC L2: {energy_key} ch{ch} peak={peak_E}keV failed: {exc}")
                             results["errors"].append({"energy": energy_key, "channel": ch,
                                                        "peak_keV": peak_E, "error": str(exc),
@@ -470,6 +502,10 @@ class ECL2Processor:
                             "channel": int(ch),
                             "E": float(fit.get("E", peak_E)),
                             "feature": fit.get("feature", "photopeak"),
+                            **({"deposition_anchor": True} if low_anchor is not None
+                               and fit["fit_quality"].get("delta_bic_background", 0.) >= 6
+                               and (fit["fit_quality"].get("amplitude_snr") or 0.) >= 3
+                               and not fit["fit_quality"].get("center_at_boundary") else {}),
                             **{key: fit[key] for key in ("model", "source_energy_keV", "gamma_energy_keV", "edge_energy_keV") if key in fit},
                             "center": float(fit["center"]),
                             "center_err": float(fit["center_err"]),
@@ -521,7 +557,7 @@ class ECL2Processor:
                         records.append(rec)
                         plot_rows.append({"record": rec, "plot": plot_data})
 
-                if not self.analysis_contract and only_point is None and data_type == "x" and len(records) >= 2:
+                if not (self.analysis_contract or full_plastic_ec) and only_point is None and data_type == "x" and len(records) >= 2:
                     ch_fits: dict[int, dict[str, Any]] = {}
                     for rec in records:
                         ch_fits[rec["channel"]] = rec
@@ -529,7 +565,7 @@ class ECL2Processor:
                     if consensus is not None:
                         for rec in list(records):
                             ch = rec["channel"]
-                            if rec.get("window_manual"):
+                            if rec.get("window_manual") or compton_enabled(self.response_payload, ch, self.response_config):
                                 # A user-selected window must survive automatic
                                 # cross-channel consensus recovery unchanged.
                                 continue

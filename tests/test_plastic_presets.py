@@ -50,6 +50,13 @@ def test_10b_manifest_limits_compton_to_ec_and_preserves_source_background_ident
     assert source["nominal_exposure_minutes"] == 60
     assert source["exposure_minutes"] == 2
     assert source["exposure_minutes_by_channel"] == {str(channel): 2. for channel in range(4)}
+    with pytest.raises(ValueError, match="138_observe_20C_285"):
+        build_plastic_profile("10B", tmp_path, full_ec=True)
+    pair(tmp_path / "tb_data/138_observe_20C_285.dat", "138_hk_20C_285.dat")
+    configured, _ = build_plastic_profile("10B", tmp_path, full_ec=True)
+    assert configured["fitting"]["plastic_tb_gain"]["reference_stem"] == "138_observe_20C_285"
+    assert configured["fitting"]["plastic_compton"]["plastic_tb_correction"] == "gain_surface"
+    assert configured["fitting"]["plastic_compton"]["xray_anchor_raw_adc"]["20"] == 78.
 
 
 def test_11b_profile_uses_confirmed_tb_index_and_dedicated_source_channels(tmp_path):

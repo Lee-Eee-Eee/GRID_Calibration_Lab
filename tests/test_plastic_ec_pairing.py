@@ -11,6 +11,7 @@ from calibration_lib.common.utils import read_json, read_parquet, read_parquet_m
 from calibration_lib.config.payload_config import SourceSpec, get_payload_config
 from calibration_lib.ec.processors.L1_processor import ECL1Processor
 from calibration_lib.ec.processors.L2_processor import ECL2Processor
+from calibration_lib.ec.processors.L3_processor import ECL3Processor
 
 
 def configured_inputs(tmp_path):
@@ -129,6 +130,32 @@ def test_explicit_role_exposures_do_not_follow_the_observed_utc_span(tmp_path):
     assert spectrum["bkg_spec"].sum() == pytest.approx(4 / (20 * 2))
 
 
+def test_xray_uses_the_same_detector_in_another_illumination_slot(tmp_path):
+    rng = np.random.default_rng(26)
+    directory = tmp_path / "11B/ec/L1"
+    for slot in (2, 3):
+        frames = []
+        for channel in range(4):
+            amplitude = rng.uniform(100., 650., 500)
+            if channel == slot:
+                amplitude = np.r_[amplitude, rng.normal(470. + 45. * (slot - 2), 24., 6000)]
+            frames.append(pd.DataFrame({"channel": channel, "amp_corr": amplitude,
+                                        "utc": np.linspace(0., 60., len(amplitude)), "temp": 20. + channel}))
+        write_parquet(directory / "parquet" / f"90keV_ch{slot}_corr.l1.parquet",
+                      pd.concat(frames, ignore_index=True))
+    processor = ECL2Processor("11B", tmp_path, response_config={"enabled": True, "plastic_tb_correction": "gain_surface"})
+    result = processor.process(directory, {"only_energies": ["90keV"], "fit_channels": [2], "bin_width": 4.})
+
+    assert not result["errors"], result["errors"]
+    record, = read_json(tmp_path / "11B/ec/L2/json/90keV_fit_results.l2.json")
+    assert record["signal_file"] == "90keV_ch2_corr.l1.parquet"
+    assert record["background_file"] == "90keV_ch3_corr.l1.parquet"
+    assert record["background_slot"] == 3
+    assert record["background_channel"] == record["channel"] == 2
+    assert record["temp"] == 22.
+    assert record["center"] == pytest.approx(470., abs=2.)
+
+
 def test_low_energy_resolved_plastic_photopeak_keeps_its_gamma_energy(tmp_path):
     rng = np.random.default_rng(17)
     signal = pd.DataFrame({"channel": 3, "amp_corr": rng.normal(50., 4., 5000),
@@ -144,6 +171,39 @@ def test_low_energy_resolved_plastic_photopeak_keeps_its_gamma_energy(tmp_path):
     assert fit["fit_mode"] != "compton_kn"
     assert fit["E"] == 59.54
     assert fit["center"] == pytest.approx(50., abs=.5)
+
+
+def test_calibrated_plastic_keeps_both_anchor_types_on_one_energy_curve(tmp_path):
+    response = {"enabled": True, "plastic_tb_correction": "gain_surface"}
+    processor = ECL3Processor("10B", tmp_path, response_config=response)
+    directory = tmp_path / "10B/ec/L2"
+    for label, energy, gamma, confirmed in (
+        ("20keV", 20., None, True), ("40keV", 40., None, True), ("55keV", 55., None, True),
+        ("65keV", 65., None, False),
+        ("src_Cs137", compton_edge_energy(661.657), 661.657, False),
+        ("src_Co60", compton_edge_energy(1332.492), 1332.492, False),
+    ):
+        row = {"E": energy, "center": 4 * energy + 3, "center_err": 1., "rsquared": .99, "sigma": 5.,
+               "resolution": 8 + 10 / np.sqrt(energy), "resolution_err": .25, "source": "src" if gamma else "x"}
+        records = [{**row, "channel": ch} for ch in range(4)]
+        if gamma:
+            records[3].update(fit_mode="compton_kn", feature="compton_edge", gamma_energy_keV=gamma)
+        if confirmed:
+            records[3]["deposition_anchor"] = True
+        write_json(directory / "json" / f"{label}_fit_results.l2.json", records)
+
+    result = processor.process(directory)
+
+    assert not result["errors"], result["errors"]
+    ch3 = result["calibration_params"]["3"]
+    assert ch3["calibration_model"] == "deposited_energy"
+    assert ch3["correction"] == "gain_surface"
+    assert ch3["EC_low"] == ch3["EC_high"] == pytest.approx([0., .25, -.75])
+    assert ch3["rsquared"] == pytest.approx(1.)
+    assert [point["feature"] for point in ch3["calibration_points"]] == ["photopeak"] * 3 + ["compton_edge"] * 2
+    assert ch3["calibration_points"][-1]["gamma_energy_keV"] == 1332.492
+    assert ch3["calibration_points"][-1]["energy_keV"] == pytest.approx(compton_edge_energy(1332.492))
+    assert result["calibration_params"]["2"]["n_points"] == 6
 
 
 @pytest.mark.parametrize("automatic,different_windows", [(True, False), (False, False), (False, True)])

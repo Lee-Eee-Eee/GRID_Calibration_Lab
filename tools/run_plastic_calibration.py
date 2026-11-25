@@ -23,6 +23,7 @@ def main():
     parser.add_argument("--shared-root", type=Path)
     parser.add_argument("--run-id")
     parser.add_argument("--tb-package", type=Path)
+    parser.add_argument("--full-ec", action="store_true", help="Use the reviewed CH3 TB reference and mixed EC anchors")
     parser.add_argument("--refresh-preset", action="store_true")
     parser.add_argument("--continue-partial", action="store_true")
     parser.add_argument("--layers", nargs="+", choices=LAYERS, default=LAYERS)
@@ -41,16 +42,18 @@ def run_layers(args, workbench):
             if state["payload"] != args.payload:
                 raise ValueError(f"Task {run_id} belongs to {state['payload']}")
             if args.refresh_preset:
-                profile, index = build_plastic_profile(args.payload, args.raw_root, shared_root=args.shared_root)
+                profile, index = build_plastic_profile(args.payload, args.raw_root, shared_root=args.shared_root,
+                                                       full_ec=args.full_ec)
                 reference = state.get("acquisition_preset") or {}
                 workbench.save_acquisition_preset(run_id, {
                     "preset_id": reference.get("id"), "profile": profile,
-                    "name": f"{args.payload} 塑闪高能 EC", "reason": "限定康普顿模型至 EC 高能区",
+                    "name": f"{args.payload} 塑闪与晶体", "reason": "更新标定输入和塑闪预设",
                 })
                 (workbench.root(run_id) / "input-index.json").write_text(
                     json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
         else:
-            profile, index = build_plastic_profile(args.payload, args.raw_root, shared_root=args.shared_root)
+            profile, index = build_plastic_profile(args.payload, args.raw_root, shared_root=args.shared_root,
+                                                   full_ec=args.full_ec)
             dataset = next(row for row in workbench.scan_datasets(raw_dir=str(args.raw_root))["datasets"]
                            if Path(row["raw_dir"]).resolve() == args.raw_root.resolve())
             preset = workbench.register_acquisition_preset({

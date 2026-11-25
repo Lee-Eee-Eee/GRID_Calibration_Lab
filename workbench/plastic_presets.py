@@ -16,6 +16,17 @@ SOURCE_LINES = {
     "Am241": [59.5409],
 }
 
+# ADC guides measured in the indexed 10B/11B campaign, before TB correction.
+_TB_REFERENCE = {
+    "10B": ("138_observe_20C_285", (1000., 2300.), 2309.8679149782447, "equal_relative_gain"),
+    "11B": ("022_Cs_20_28.5_observe", (1800., 3200.), 3982.184321249175, "minimax_relative"),
+}
+_XRAY_ANCHORS = {
+    "10B": {"20": 78., "25": 98., "30": 126., "35": 142., "40": 166., "45": 190.},
+    "11B": {"20": 94., "25": 126., "30": 150., "35": 174., "40": 210., "45": 238.,
+            "47": 254., "49": 258., "50": 274., "51": 270., "55": 286.},
+}
+
 
 def _waveform_endpoints(path: Path) -> dict[str, float]:
     """Read channel clock endpoints from 560-byte waveform packets.
@@ -158,7 +169,8 @@ def _eleven_b(root, shared):
     return rows
 
 
-def build_plastic_profile(payload: str, raw_root: Path, *, shared_root: Path | None = None):
+def build_plastic_profile(payload: str, raw_root: Path, *, shared_root: Path | None = None,
+                          full_ec: bool = False):
     """Build a manifest with acquisition identities and per-source backgrounds."""
     if payload not in ("10B", "11B"):
         raise ValueError("Plastic preset requires 10B or 11B")
@@ -187,6 +199,17 @@ def build_plastic_profile(payload: str, raw_root: Path, *, shared_root: Path | N
         "compton_min_gamma_keV": 200.,
         "source_backgrounds": source_backgrounds,
     }
+    if full_ec:
+        stem, window, peer, objective = _TB_REFERENCE[payload]
+        if not any(row["kind"] == "tb" and row["stem"] == stem for row in rows):
+            raise ValueError(f"{payload} full EC preset requires the reviewed TB reference {stem}")
+        profile["fitting"]["plastic_tb_gain"] = {
+            "method": "spectral_alignment", "reference_stem": stem, "reference_window": list(window),
+            "peer_reference_adc": peer, "objective": objective,
+        }
+        profile["fitting"]["plastic_compton"].update(
+            plastic_tb_correction="gain_surface", xray_anchor_raw_adc=dict(_XRAY_ANCHORS[payload]),
+        )
     profile["reading_basis"] = {
         "payload": payload,
         "waveform_bytes": 560,
