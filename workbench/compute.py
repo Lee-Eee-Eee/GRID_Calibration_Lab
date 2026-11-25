@@ -106,10 +106,13 @@ class ComputeAdapter:
     def observations(self, payload):
         return discover(self._base_config(payload)[1], self.acquisition) if self.acquisition else None
 
+    def response_config(self):
+        return (self.acquisition or {}).get("fitting", {}).get("plastic_compton", {})
+
     def contract_options(self):
         profile = self.acquisition or {}
         return {"analysis_contract": profile.get("analysis_contract"),
-                "analysis_config": profile.get("analysis_config", {})}
+                "analysis_config": profile.get("analysis_config", {}), "response_config": self.response_config()}
 
     def historical_layer(self, payload: str, layer: str) -> Path:
         """Read-only source layer; an edited output label never renames its input."""
@@ -655,7 +658,7 @@ class ComputeAdapter:
                 continue
         if selected_path is None:
             return {"params": None, "points": rows, "grid": None, "diagnostics": {}, "version": None}
-        evaluator = ECL1Processor(payload, product_root, response_payload=self.detector_payload(payload))._gain_temp_bias_model
+        evaluator = ECL1Processor(payload, product_root, response_payload=self.detector_payload(payload), response_config=self.response_config())._gain_temp_bias_model
         manifest_path = self._layer_dir(product_root, payload, "TB_L2") / "json" / "L2_manifest.json"
         manifest = read_json(manifest_path) if manifest_path.exists() else {}
         excluded = set(manifest.get("excluded_points", []))
@@ -812,6 +815,24 @@ class ComputeAdapter:
                 "display_note": "Histogram is focused on the configured EC review window; events outside the shown ADC range are counted separately",
             }
         )
+
+    def _with_source_backgrounds(self, payload, product_root, input_layer, pattern, selection,
+                                 *, native, native_background, exposure):
+        sources = [stem for stem in selection or [] if stem.startswith("src_") and not stem.startswith("src_bkg_")]
+        if not sources:
+            return selection
+        mapping = self.response_config().get("source_backgrounds", {})
+        required = {mapping[stem] for stem in sources if stem in mapping}
+        backgrounds = set()
+        for directory in (self._layer_dir(product_root, payload, input_layer) / "parquet",
+                          self.historical_layer(payload, input_layer) / "parquet"):
+            for path in directory.glob(pattern):
+                stem = _stem(path.name)
+                accepted = (stem in required if mapping else stem == native_background if native else
+                            not self.acquisition or stem == f"src_bkg_{float(exposure):g}m")
+                if accepted:
+                    backgrounds.add(stem)
+        return sorted(set(selection) | backgrounds | required)
 
     def _hydrate(
         self, payload: str, product_root: Path, layer: str, stems: list[str] | None = None
@@ -1054,20 +1075,11 @@ class ComputeAdapter:
                 raise ValueError(
                     "EC L1 requires an explicitly selected TB L2 JSON version; select an existing package or compute TB L2"
                 )
-            if selection is not None and any(
-                item.startswith("src_") and not item.startswith("src_bkg_") for item in selection
-            ):
-                backgrounds = {
-                    _stem(path.name)
-                    for directory in (
-                        self._layer_dir(product_root, payload, "EC_L0") / "parquet",
-                        self.historical_layer(payload, "EC_L0") / "parquet",
-                    )
-                    for path in directory.glob("src_bkg_*.l0.parquet")
-                    if ((_stem(path.name) == native_background) if native else
-                        (not self.acquisition or _stem(path.name) == f"src_bkg_{float(cfg.bkg_exposure_minutes):g}m"))
-                }
-                selection = sorted(set(selection) | backgrounds)
+            selection = self._with_source_backgrounds(
+                payload, product_root, "EC_L0", "src_bkg_*.l0.parquet", selection,
+                native=native, native_background=native_background,
+                exposure=cfg.bkg_exposure_minutes,
+            )
             hydrated = self._hydrate(payload, product_root, "EC_L0", selection)
             self._verify_acquisition_inputs(payload, product_root, "EC_L0", selection)
             result = ECL1Processor(payload, product_root, response_payload=self.detector_payload(payload),
@@ -1075,20 +1087,11 @@ class ComputeAdapter:
         elif layer == "EC_L2":
             if tb_path is None or not Path(tb_path).is_file():
                 raise ValueError("EC L2 requires the explicitly selected TB L2 dependency")
-            if selection is not None and any(
-                item.startswith("src_") and not item.startswith("src_bkg_") for item in selection
-            ):
-                backgrounds = {
-                    _stem(path.name)
-                    for directory in (
-                        self._layer_dir(product_root, payload, "EC_L1") / "parquet",
-                        self.historical_layer(payload, "EC_L1") / "parquet",
-                    )
-                    for path in directory.glob("src_bkg_*_corr.l1.parquet")
-                    if ((_stem(path.name) == native_background) if native else
-                        (not self.acquisition or _stem(path.name) == f"src_bkg_{float(cfg.bkg_exposure_minutes):g}m"))
-                }
-                selection = sorted(set(selection) | backgrounds)
+            selection = self._with_source_backgrounds(
+                payload, product_root, "EC_L1", "src_bkg_*_corr.l1.parquet", selection,
+                native=native, native_background=native_background,
+                exposure=cfg.bkg_exposure_minutes,
+            )
             hydrated = self._hydrate(payload, product_root, "EC_L1", selection)
             self._verify_acquisition_inputs(payload, product_root, "EC_L1", selection)
             selected_files = [
@@ -1100,7 +1103,7 @@ class ComputeAdapter:
                 raise ValueError(
                     "EC L1 input is incomplete for this scope; compute EC L1 with the selected TB version first"
                 )
-            expected = ECL1Processor(payload, product_root, response_payload=self.detector_payload(payload))._load_tb_params(Path(tb_path))
+            expected = ECL1Processor(payload, product_root, response_payload=self.detector_payload(payload), response_config=self.response_config())._load_tb_params(Path(tb_path))
             for path in selected_files:
                 actual = read_parquet_metadata(path, "tb_correction").get("tb_params_used", {})
                 if any(actual.get(str(ch)) != params for ch, params in expected.items()):
@@ -1115,7 +1118,7 @@ class ComputeAdapter:
                 if selection is not None
                 else None
             )
-            if native and selection is not None:
+            if (native or self.response_config().get("enabled")) and selection is not None:
                 energies = sorted({f"src_{row['source']}" if row["kind"] == "source" else
                                    f"{float(row['energy_keV']):g}keV" for row in rows
                                    if row["stem"] in selection and row["kind"] in ("source", "xray")})
@@ -1229,7 +1232,7 @@ class ComputeAdapter:
                     if config["ec_point_id"] not in item.get("points_updated", []):
                         errors.append(f"Requested EC point was not fitted: {config['ec_point_id']}")
                     continue
-                expected_channels = set(result.get("fit_channels", [ch for ch in range(4) if not unsupported_spectral_model(self.detector_payload(payload), ch)]))
+                expected_channels = set(result.get("fit_channels", [ch for ch in range(4) if not unsupported_spectral_model(self.detector_payload(payload), ch, self.response_config())]))
                 updated_channels = set(item.get("channels_updated", [record.get("channel") for record in records if not record.get("placeholder")]))
                 if not expected_channels <= updated_channels:
                     errors.append(f"Incomplete EC L2 channels for {item['energy']}")
@@ -1238,12 +1241,13 @@ class ComputeAdapter:
             errors.append("TB surface fit did not produce all four channels")
         if layer == "EC_L3":
             for channel in range(4):
-                if unsupported_spectral_model(self.detector_payload(payload), channel):
+                if unsupported_spectral_model(self.detector_payload(payload), channel, self.response_config()):
                     continue
                 record = result.get("calibration_params", {}).get(str(channel))
-                if not record or record.get("EC_low") is None:
+                high_only = record and record.get("calibration_model") == "compton_edges_linear" and record.get("EC_high")
+                if not record or (record.get("EC_low") is None and not high_only):
                     errors.append(f"No valid energy coefficients for channel {channel}")
-                elif record.get("resolution_low") is None or record.get("resolution_high") is None:
+                elif not high_only and (record.get("resolution_low") is None or record.get("resolution_high") is None):
                     warnings.append(
                         f"Channel {channel}: insufficient usable points for one resolution segment"
                     )

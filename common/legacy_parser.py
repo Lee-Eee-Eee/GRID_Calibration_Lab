@@ -440,7 +440,12 @@ def parse_event_hk_to_dataframe(
     tail_samples = int(transform.get("tail_samples", 60))
     if tail_samples < 1:
         raise ValueError("HK 尾部平均样本数必须大于零")
+    active_channels = observation.get("channels", list(range(4)))
+    if (not isinstance(active_channels, (list, tuple)) or not active_channels
+            or any(type(channel) is not int or channel not in range(4) for channel in active_channels)):
+        raise ValueError("观测 channels 必须为非空物理通道编号列表（0–3）")
     for c in range(4):
+        requires_conditions = c in active_channels and np.any(ch == c)
         t_name = fields.get("temp", "sipm_temp{channel}").format(channel=c, ch=c)
         v_name = fields.get("bias", "sipm_voltage{channel}").format(channel=c, ch=c)
         t_raw = np.asarray(hk_data.get(t_name, []), dtype=float).reshape(-1)
@@ -450,12 +455,12 @@ def parse_event_hk_to_dataframe(
             current_raw = np.asarray(hk_data.get(current_name, []), dtype=float).reshape(-1)
             t_c = convert_hk_temperature(t_raw, transform)
             v_c = convert_hk_bias(v_raw, current_raw, transform)
-            if np.any(ch == c) and (not t_c.size or not v_c.size):
+            if requires_conditions and (not t_c.size or not v_c.size):
                 raise ValueError(f"HK 缺少通道 {c} 的温度/偏压字段 {t_name!r}/{v_name!r}；请核对字段映射")
             if transform.get("hk_selection", "legacy_tail") == "stable_plateau":
                 tolerance = float(transform.get("stable_bias_tolerance", 0.2))
                 active = np.isfinite(v_c) & (v_c > float(transform.get("stable_bias_min", 20)))
-                if not active.any() and np.any(ch == c):
+                if not active.any() and requires_conditions:
                     raise ValueError(f"HK 通道 {c} 没有有效稳态偏压；请核对电流修正和稳态阈值")
                 if active.any():
                     # Acquisition files may continue recording HK through a

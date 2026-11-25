@@ -27,10 +27,18 @@ function plotTarget(chart) { for (const child of [...chart.children]) if (child.
 function isPeakReviewLayer(layer = state.layer) { return ["TB_L1", "EC_L2"].includes(layer); }
 function detectorPayload() { return state.run?.acquisition_preset?.payload || state.run?.dataset?.profile || state.run?.dataset?.source_payload || state.run?.payload || ""; }
 function hasPlasticChannel() { return ["10B", "11B"].includes(String(detectorPayload()).toUpperCase()); }
-function supportedFitChannels() { return hasPlasticChannel() ? [0, 1, 2] : [0, 1, 2, 3]; }
+function plasticComptonEnabled() { return hasPlasticChannel() && (state.run?.spectral_models?.plastic_compton === true || state.run?.acquisition?.profile?.fitting?.plastic_compton?.enabled === true); }
+function supportedFitChannels(layer = state.layer) { return hasPlasticChannel() && (layer.startsWith("TB") || !plasticComptonEnabled()) ? [0, 1, 2] : [0, 1, 2, 3]; }
+function uncorrectedPlasticChannel() {
+  return plasticComptonEnabled() && state.channel === 3 && state.layer.startsWith("EC")
+    && state.run?.spectral_models?.plastic_tb_correction === "uncorrected";
+}
+function isComptonFit(fit) { return String(fit?.fit_mode || fit?.mode || "").startsWith("compton") || fit?.model === "klein_nishina_gaussian"; }
+function ecLineEnergy(point = state.point) { return point?.gamma_energy_keV ?? point?.source_energy_keV ?? point?.E; }
+function ecEnergyText(point) { return isComptonFit(point) ? `γ ${number(ecLineEnergy(point), 3)} keV · 康普顿边 ${number(point.edge_energy_keV ?? point.E, 3)} keV` : `${number(point?.E, 3)} keV`; }
 function unsupportedSpectralModel(channel = state.channel, point = state.point, spectrum = state.spectrum) {
   if (!["TB_L1", "TB_L2", "EC_L2", "EC_L3"].includes(state.layer)) return "";
-  if (hasPlasticChannel() && channel === 3) return "塑料闪烁体 · 康普顿响应，拟合方案待定";
+  if (hasPlasticChannel() && channel === 3) return plasticComptonEnabled() && state.layer.startsWith("EC") ? "" : "塑料闪烁体 · 康普顿响应，拟合方案待定";
   const value = spectrum?.unsupported_spectral_model || point?.unsupported_spectral_model;
   return typeof value === "string" ? value : value?.reason || "";
 }
@@ -59,7 +67,8 @@ function fitCompletionFeedback(job, automatic, channel) {
 }
 function updateSpectralModelControls() {
   const reason = unsupportedSpectralModel(), holder = $("spectral-model-note");
-  holder.hidden = !reason; holder.textContent = reason;
+  const uncorrectedPlastic = uncorrectedPlasticChannel();
+  holder.hidden = !reason && !uncorrectedPlastic; holder.textContent = reason || (uncorrectedPlastic ? "CH3 · 未作温偏校正" : "");
   for (const id of ["fit-spectrum", "auto-fit-spectrum", "refit-tb", "run-layer"]) {
     if ($(id).dataset.unsupportedReason && $(id).title === $(id).dataset.unsupportedReason) $(id).title = "";
     delete $(id).dataset.unsupportedReason;
@@ -70,7 +79,7 @@ function updateSpectralModelControls() {
     $("peak-diagnostics").hidden = true;
     clear($("spectrum-params"));
   }
-  $("l1-fit-all-channels").textContent = hasPlasticChannel() ? "拟合此文件 · CH 0–2" : "拟合此文件 · 四通道";
+  $("l1-fit-all-channels").textContent = supportedFitChannels().length === 3 ? "拟合此文件 · CH 0–2" : "拟合此文件 · 四通道";
   $("fit-next-step").hidden = !isPeakReviewLayer();
   $("review-next-layer").textContent = state.layer === "TB_L1" ? "TB L2 · 曲面拟合 →" : `${layerDisplay("EC_L3")} · 能量刻度 →`;
 }
@@ -197,7 +206,7 @@ function inputHasChannelScope() { return inputSelection.mode === "input" && ["TB
 function inputScopeChannels(candidate) {
   if (!inputHasChannelScope()) return [];
   if (candidate?.channels?.length) return candidate.channels;
-  return ["TB_L1", "EC_L2"].includes(inputSelection.layer) ? supportedFitChannels() : [0, 1, 2, 3];
+  return ["TB_L1", "EC_L2"].includes(inputSelection.layer) ? supportedFitChannels(inputSelection.layer) : [0, 1, 2, 3];
 }
 function inputScopeDescription(scope = {}) {
   const observations = scope.observations || scope.stems || [], channels = scope.channels || [];
@@ -1005,7 +1014,7 @@ function ecPeakChanged() { state.ecPeakDirty = true; $("ec-peak-save-status").te
 function captureEcPeakWindow() {
   const draft = state.ecPeakDraft;
   if (!draft || draft.energy_key !== currentEcSourceKey() || !state.dirty) return;
-  const line = draft.lines.find(item => Number(item.energy_keV) === Number(state.point?.E));
+  const line = draft.lines.find(item => Number(item.energy_keV) === Number(ecLineEnergy()));
   if (line) { line.windows ||= {}; line.windows[String(state.channel)] = { lo: windowValue("window-lo"), hi: windowValue("window-hi") }; }
 }
 function renderEcSourceConfig() {
@@ -1028,7 +1037,7 @@ function renderEcSourceConfig() {
   $("ec-source-caption").textContent = "";
   $("ec-peak-save-status").textContent = state.ecPeakDirty ? "待保存" : "";
   for (const [index, line] of draft.lines.entries()) {
-    const active = Number(line.energy_keV) === Number(state.point?.E), row = node("tr", active ? "active" : ""); row.dataset.energy = line.energy_keV;
+    const active = Number(line.energy_keV) === Number(ecLineEnergy()), row = node("tr", active ? "active" : ""); row.dataset.energy = line.energy_keV;
     if(active) state.ecPeakSelectedIndex=index;
     const pointId = ecPeakIdentity(source.energy_key, line.energy_keV), point = state.ecOverview?.points?.find(item => item.id === pointId);
     const pending = point?.pending_window || (state.run.pending_ec_windows || []).includes(pointId);
@@ -1068,9 +1077,9 @@ function updateEcSourceControls() {
 function syncEcPeakWindowInputs() {
   if (state.layer !== "EC_L2") return;
   captureEcPeakWindow();
-  const source=currentEcSource(), line=source?.lines?.find(item=>Number(item.energy_keV)===Number(state.point?.E));
+  const source=currentEcSource(), line=source?.lines?.find(item=>Number(item.energy_keV)===Number(ecLineEnergy()));
   if (line) { line.windows ||= {}; line.windows[String(state.channel)]={lo:windowValue("window-lo"),hi:windowValue("window-hi")}; }
-  const row=$("ec-peak-rows")?.querySelector(`tr[data-energy="${Number(state.point?.E)}"]`);
+  const row=$("ec-peak-rows")?.querySelector(`tr[data-energy="${Number(ecLineEnergy())}"]`);
   for (const [field,id] of [["lo","window-lo"],["hi","window-hi"]]) { const input=row?.querySelector(`[data-peak-field="${field}"]`); if(input) input.value=$(id).value; }
 }
 function ecPeakSaveBody(draft = state.ecPeakDraft) {
@@ -1101,7 +1110,7 @@ async function saveEcPeakConfig(reload = true) {
     const result = await api(`/api/runs/${encodeURIComponent(runId)}/ec-peak-config`, {method:"PATCH",body});
     if (runId !== state.run?.id) return;
     state.ecPeakConfig = result; state.ecPeakDirty = false; state.ecPeakDraft = null;
-    if (selectedEnergy && state.point?.id === selectedId && currentEcSourceKey() === body.energy_key && Number(state.point.E) !== selectedEnergy) { state.point={...state.point,id:ecPeakIdentity(body.energy_key,selectedEnergy),E:selectedEnergy,center:null,fit_status:"not_fitted"}; rememberView(); }
+    if (selectedEnergy && state.point?.id === selectedId && currentEcSourceKey() === body.energy_key && Number(ecLineEnergy()) !== selectedEnergy) { state.point={id:ecPeakIdentity(body.energy_key,selectedEnergy),stem:body.energy_key,energy_key:body.energy_key,channel:state.channel,E:selectedEnergy,center:null,fit_status:"not_fitted"}; rememberView(); }
     recordSavedFiles(result.saved_files || result.files || [], "能线与窗口配置");
     $("ec-peak-save-status").textContent = "已保存";
     if (reload && context === ecSourceContext()) { await refreshRun(false); await loadSurfaceSafely(); }
@@ -1142,7 +1151,7 @@ function ecSourceWindowOverlays() {
   for(const line of source.lines || []) {
     const point=state.ecOverview?.points?.find(item=>item.id===ecPeakIdentity(source.energy_key,line.energy_keV)), bounds=line.windows?.[String(state.channel)] || point;
     if (!(Number.isFinite(bounds?.lo) && Number.isFinite(bounds?.hi) && bounds.hi>bounds.lo)) continue;
-    const selected=Number(line.energy_keV)===Number(state.point?.E);
+    const selected=Number(line.energy_keV)===Number(ecLineEnergy());
     if(!selected) shapes.push({type:"rect",xref:"x",yref:"paper",x0:bounds.lo,x1:bounds.hi,y0:0,y1:1,fillcolor:"rgba(107,132,166,.04)",line:{color:"#b8c5d6",width:1,dash:"dot"},layer:"below"});
     const center = point?.center ?? line.centers?.[String(state.channel)];
     annotations.push({x:Number.isFinite(center) ? center : (bounds.lo+bounds.hi)/2,y:1,xref:"x",yref:"paper",text:`${number(line.energy_keV,3)} keV`,showarrow:false,yanchor:"top",yshift:-5,font:{...chartFont,size:11,color:selected?chartColors.fit:"#728294"},bgcolor:"rgba(255,255,255,.85)"});
@@ -1152,13 +1161,13 @@ function ecSourceWindowOverlays() {
 
 function filteredEcReviewPoints() {
   const search = $("peak-file-search").value.trim().toLowerCase();
-  return (state.ecOverview?.points || []).filter(point => !search || `${point.stem || point.source_name || ""} ${point.E ?? ""}`.toLowerCase().includes(search));
+  return (state.ecOverview?.points || []).filter(point => !search || `${point.stem || point.source_name || ""} ${point.E ?? ""} ${ecLineEnergy(point) ?? ""}`.toLowerCase().includes(search));
 }
 
 function renderEcReviewFiles() {
   if (state.layer !== "EC_L2") return;
   const points = filteredEcReviewPoints(), select = clear($("point-select"));
-  for (const point of points) select.append(new Option(`${number(point.E, 3)} keV · ${point.stem || point.source_name || "能线"}`, point.id));
+  for (const point of points) select.append(new Option(`${ecEnergyText(point)} · ${point.stem || point.source_name || "能线"}`, point.id));
   select.value = state.point?.id || "";
   const index = points.findIndex(point => point.id === state.point?.id);
   $("peak-file-position").textContent = `${index < 0 ? "—" : index + 1} / ${points.length}`;
@@ -1343,7 +1352,8 @@ async function selectPoint(point) {
     $("window-lo").disabled = state.busy; $("window-hi").disabled = state.busy;
     $("window-status").textContent = unsupportedSpectralModel() ? "模型待定" : (state.run.pending_windows || []).includes(point.id) ? "待重拟合" : spectrum.fit ? "" : "未拟合";
     const params = clear($("spectrum-params"));
-    for (const [label, value] of [["峰位 / ADC", `${number(fit.center, 3)} ± ${number(fit.center_err, 3)}`], ["σ / ADC", number(fit.sigma, 3)], ["分辨率", fit.resolution === undefined ? "—" : `${number(fit.resolution * (fit.resolution > 1 ? 1 : 100), 2)}%`], [nativeContract() ? "约化 χ²" : "R²", number(nativeContract() ? (fit.redchi ?? fit.chi2_reduced ?? fit.fit_quality?.redchi) : fit.rsquared, 5)], ["拟合模型", fit.fit_mode || fit.mode || "—"]]) {
+    const compton = isComptonFit(fit);
+    for (const [label, value] of [[compton ? "康普顿边 / ADC" : "峰位 / ADC", `${number(fit.center, 3)} ± ${number(fit.center_err, 3)}`], [compton ? "展宽 σ / ADC" : "σ / ADC", number(fit.sigma, 3)], [compton ? "边缘相对展宽" : "分辨率", fit.resolution === undefined ? "—" : `${number(fit.resolution * (fit.resolution > 1 ? 1 : 100), 2)}%`], [nativeContract() ? "约化 χ²" : "R²", number(nativeContract() ? (fit.redchi ?? fit.chi2_reduced ?? fit.fit_quality?.redchi) : fit.rsquared, 5)], ["拟合模型", compton ? "Klein–Nishina · 高斯展宽" : fit.fit_mode || fit.mode || "—"]]) {
       const item = node("div", "param-item"); item.append(node("span", "", label), node("strong", "", value)); params.append(item);
     }
     const quality = spectrum.input_quality;
@@ -1405,9 +1415,9 @@ async function renderSpectrum() {
   const displayedY = (data.y || []).map(value => Number.isFinite(value) && (hasNegative || value > 0) ? value : null);
   const traces = [{ type: "scatter", mode: "lines", x: data.x || [], y: displayedY, line: { color: chartColors.ink, width: 1.2, shape: "hv" }, name: rateSpectrum ? "净计数率" : "真实计数谱", hovertemplate: rateSpectrum ? "ADC %{x:.1f}<br>净计数率 %{y:.5g}<extra></extra>" : "ADC %{x:.1f}<br>计数 %{y:.0f}<extra></extra>" }];
   const curve = ["TB_L0", "EC_L0", "EC_L1"].includes(state.layer) || unsupportedSpectralModel() ? {} : data.curve || {};
-  if (curve.x?.length && curve.y?.length) traces.push({ type: "scatter", mode: "lines", x: curve.x, y: curve.y, line: { color: chartColors.fit, width: 2.1 }, name: "峰 + 背景拟合", hovertemplate: "ADC %{x:.1f}<br>拟合 %{y:.2f}<extra></extra>" });
+  if (curve.x?.length && curve.y?.length) traces.push({ type: "scatter", mode: "lines", x: curve.x, y: curve.y, line: { color: chartColors.fit, width: 2.1 }, name: isComptonFit(data.fit) ? "康普顿谱拟合" : "峰 + 背景拟合", hovertemplate: "ADC %{x:.1f}<br>拟合 %{y:.2f}<extra></extra>" });
   else if (curve.x?.length && curve.gaussian?.length) traces.push({ type: "scatter", mode: "lines", x: curve.x, y: curve.gaussian, line: { color: chartColors.fit, width: 1.8, dash: "dash" }, name: "高斯峰分量（历史背景参数缺失）", hovertemplate: "ADC %{x:.1f}<br>高斯分量 %{y:.2f}<extra></extra>" });
-  if (curve.x?.length && curve.background?.length) traces.push({ type: "scatter", mode: "lines", x: curve.x, y: curve.background.map(value => Number.isFinite(value) && (hasNegative || value > 0) ? value : null), line: { color: "#89939d", width: 1.3, dash: "dash" }, name: "背景", hoverinfo: "skip" });
+  if (curve.x?.length && curve.background?.length) traces.push({ type: "scatter", mode: "lines", x: curve.x, y: curve.background.map(value => Number.isFinite(value) && (hasNegative || value > 0) ? value : null), line: { color: "#89939d", width: 1.3, dash: "dash" }, name: isComptonFit(data.fit) ? "连续谱项" : "背景", hoverinfo: "skip" });
   const lo = windowValue("window-lo"); const hi = windowValue("window-hi"); const width = hi - lo;
   const binWidth = spectrumBinWidth(data);
   const fullSource = !!(state.ecFullSource && state.layer === "EC_L2" && currentEcSource() && data.x?.length);
@@ -1417,12 +1427,12 @@ async function renderSpectrum() {
   const peak = peakPlotDetails(data), sourceWindows=ecSourceWindowOverlays(); traces.push(...peak.traces);
   const focusedY = state.layer === "EC_L2" && !fullSource ? visibleSpectrumYRange(traces, range, {logarithmic:yType === "log"}) : undefined;
   const rateAxis = state.layer === "EC_L2" ? {range:focusedY,autorange:!focusedY} : {};
-  await Plotly.react(plotTarget(chart), traces, { margin: { l: 55, r: 16, t: editable ? 28 : 14, b: 41 }, font: chartFont, hoverlabel: chartHover, paper_bgcolor: "#fff", plot_bgcolor: "#fff", showlegend: false, xaxis: { ...axisStyle, title: { text: state.layer.startsWith("EC") && state.layer !== "EC_L0" ? "校正 ADC" : "ADC", standoff: 5 }, range }, yaxis: { ...axisStyle, title: { text: data.y_label || (binWidth ? `计数 / ${number(binWidth, 3)} ADC bin` : "计数 / bin"), standoff: 6 }, type:yType, dtick:yType === "log" ? "D2" : undefined, exponentformat: "power", ...rateAxis }, shapes: [...sourceWindows.shapes, ...(editable ? windowShapes(lo, hi) : []), ...peak.shapes], annotations: sourceWindows.annotations, hovermode: "closest", uirevision: `${state.run.id}-${state.channel}-${state.point.id || state.point.stem}` }, plotConfig);
+  await Plotly.react(plotTarget(chart), traces, { margin: { l: 55, r: 16, t: editable ? 28 : 14, b: 41 }, font: chartFont, hoverlabel: chartHover, paper_bgcolor: "#fff", plot_bgcolor: "#fff", showlegend: false, xaxis: { ...axisStyle, title: { text: uncorrectedPlasticChannel() ? "原始 ADC" : rateSpectrum ? "校正 ADC" : "ADC", standoff: 5 }, range }, yaxis: { ...axisStyle, title: { text: data.y_label || (binWidth ? `计数 / ${number(binWidth, 3)} ADC bin` : "计数 / bin"), standoff: 6 }, type:yType, dtick:yType === "log" ? "D2" : undefined, exponentformat: "power", ...rateAxis }, shapes: [...sourceWindows.shapes, ...(editable ? windowShapes(lo, hi) : []), ...peak.shapes], annotations: sourceWindows.annotations, hovermode: "closest", uirevision: `${state.run.id}-${state.channel}-${state.point.id || state.point.stem}` }, plotConfig);
   if (context !== plotContext()) return;
   if (isPeakReviewLayer()) {
-    $("surface-caption").textContent = `${state.point.stem}${state.layer === "EC_L2" ? ` · ${number(state.point.E, 3)} keV` : ""}${binWidth && !rateSpectrum ? ` · ${number(binWidth, 3)} ADC/bin` : ""}`;
+    $("surface-caption").textContent = `${state.point.stem}${state.layer === "EC_L2" ? ` · ${ecEnergyText(data.fit || state.point)}` : ""}${binWidth && !rateSpectrum ? ` · ${number(binWidth, 3)} ADC/bin` : ""}`;
     $("observed-spectrum-label").textContent = rateSpectrum ? "净计数率" : "计数谱";
-    $("fitted-spectrum-label").textContent = curve.y?.length ? "峰 + 背景拟合" : "高斯峰分量";
+    $("fitted-spectrum-label").textContent = curve.y?.length ? isComptonFit(data.fit) ? "康普顿谱拟合" : "峰 + 背景拟合" : "高斯峰分量";
     $("l1-spectrum-legend").dataset.fitAvailable = String(Boolean(curve.y?.length || curve.gaussian?.length));
     $("l1-spectrum-legend").dataset.backgroundAvailable = String(Boolean(curve.background?.length));
     await Plotly.relayout(chart, {"margin.l":65,"margin.r":22});
@@ -1518,7 +1528,7 @@ async function autoFitSpectrum() {
   const unsupported = unsupportedSpectralModel(); if (unsupported) throw new Error(unsupported);
   const settings={min_significance:Number($("peak-min-significance").value)}, ec=state.layer.startsWith("EC");
   for(const [id,key] of [["peak-noise-ceiling","noise_ceiling"],["peak-expected-center","expected_center"]]) if($(id).value.trim()!=="") settings[key]=Number($(id).value);
-  if(ec && settings.expected_center !== undefined) settings.expected_energy_keV=Number(state.point.E);
+  if(ec && settings.expected_center !== undefined) settings.expected_energy_keV=Number(ecLineEnergy());
   if(Object.values(settings).some(v=>!Number.isFinite(v))) throw new Error("请填写有效的自动寻峰约束。");
   if (state.selecting || !state.spectrum) throw new Error("谱文件正在切换，请等待载入完成。");
   const runId=state.run.id, point=state.point, channel=state.channel;
@@ -1906,7 +1916,7 @@ async function renderRawMain() {
   const data = state.spectrum;
   if (!data) { chartMessage("surface-chart", "正在载入文件列表与真实脉冲谱…"); return; }
   const traces = [{ type: "scatter", mode: "lines", x: data.x || [], y: (data.y || []).map((n) => n > 0 ? n : null), line: { color: chartColors.ink, width: 1.4, shape: "hv" }, hovertemplate: "ADC %{x:.1f}<br>计数 %{y:.0f}<extra></extra>" }];
-  await Plotly.react(plotTarget($("surface-chart")), traces, basicPlotLayout(data.field === "amp_corr" ? "校正 ADC" : "ADC", "计数 / bin", { yaxis: { ...axisStyle, type: "log", dtick: "D2", title: { text: "计数 / bin" } }, xaxis: { ...axisStyle, title: { text: data.field === "amp_corr" ? "校正 ADC" : "ADC" }, range: data.display_range } }), plotConfig);
+  await Plotly.react(plotTarget($("surface-chart")), traces, basicPlotLayout(data.field === "amp_corr" ? (uncorrectedPlasticChannel() ? "原始 ADC" : "校正 ADC") : "ADC", "计数 / bin", { yaxis: { ...axisStyle, type: "log", dtick: "D2", title: { text: "计数 / bin" } }, xaxis: { ...axisStyle, title: { text: data.field === "amp_corr" ? (uncorrectedPlasticChannel() ? "原始 ADC" : "校正 ADC") : "ADC" }, range: data.display_range } }), plotConfig);
   if (context !== plotContext()) return;
   $("surface-caption").textContent = `${data.stem || state.point?.stem} · CH ${state.channel} · ${number(data.n_events ?? data.y?.reduce((a, b) => a + b, 0), 0)} 事件`;
   $("point-count").textContent = `${state.layer === "TB_L0" ? state.surface?.points?.length || 0 : state.ecOverview?.files?.length || 0} 个文件`;
@@ -1940,7 +1950,7 @@ async function loadEcAnalysis() {
     points = files.map((f) => typeof f === "string" ? { id: f, stem: f } : { ...f, id: f.id || f.stem, stem: f.stem || f.name }); overview.files = points;
   }
   const previousId = state.point?.id || preferredPoint().id, previousStem = state.point?.stem || preferredPoint().stem; const select = clear($("point-select"));
-  for (const p of points) select.append(new Option(raw ? p.stem : `${number(p.E, 3)} keV · ${p.stem || p.source_name || "能线"}${isExcluded(p) ? " · 已屏蔽" : ""}`, p.id));
+  for (const p of points) select.append(new Option(raw ? p.stem : `${ecEnergyText(p)} · ${p.stem || p.source_name || "能线"}${isExcluded(p) ? " · 已屏蔽" : ""}`, p.id));
   if (!raw) await renderEcOverview();
   if (token !== state.loadToken || runId !== state.run.id || layer !== state.layer || selection !== state.spectrumToken) return;
   const selected = points.find((p) => p.id === previousId) || points.find((p) => p.stem === previousStem) || points.find((p) => !isExcluded(p)) || points[0];
@@ -1989,20 +1999,25 @@ async function renderEcOverview() {
   if (["EC_L0", "EC_L1"].includes(state.layer)) return renderRawMain();
   if (state.layer === "EC_L2") { renderEcReviewFiles(); return; }
   $("residual-chart").classList.remove("metadata-chart");
+  const plasticCalibration = data.params?.calibration_model === "compton_edges_linear";
+  const adcAxis = plasticCalibration ? "原始康普顿边 / ADC" : "校正峰位 / ADC";
+  const energyAxis = plasticCalibration ? "沉积能量 / keV" : "能量 / keV";
   const traces = [];
   const scale = $("ec-axis-scale").value === "linear" ? "linear" : "log";
   if (l3 && data.curve?.x?.length) traces.push({ type: "scatter", mode: "lines", x: data.curve.x, y: data.curve.y, connectgaps: false, line: { color: chartColors.fit, width: 1.8 }, name: "E = f(ADC)", hoverinfo: "skip" });
   const x = (p) => l3 ? p.center : p.E, y = (p) => l3 ? p.E : p.center;
-  traces.push({ type: "scatter", mode: "markers", x: points.map(x), y: points.map(y), error_y: l3 ? undefined : { type: "data", array: points.map((p) => p.center_err || 0), visible: true, thickness: 1, color: "#6888b1" }, customdata: points.map((p) => p.id), text: points.map((p) => `${p.stem}<br>${number(p.E, 3)} keV · ${ecPointStatus(p)}`), marker: { color: points.map((p) => isExcluded(p) ? chartColors.excluded : pointUsage(p) === false ? chartColors.muted : chartColors.blue), symbol: points.map((p) => isExcluded(p) ? "x" : "circle"), size: 8, line: { color: "#fff", width: .8 } }, name: "真实能峰", hovertemplate: "%{text}<br>横坐标 %{x:.3f}<br>纵坐标 %{y:.3f}<extra></extra>" });
+  traces.push({ type: "scatter", mode: "markers", x: points.map(x), y: points.map(y), error_y: l3 ? undefined : { type: "data", array: points.map((p) => p.center_err || 0), visible: true, thickness: 1, color: "#6888b1" }, customdata: points.map((p) => p.id), text: points.map((p) => `${p.stem}<br>${ecEnergyText(p)} · ${ecPointStatus(p)}`), marker: { color: points.map((p) => isExcluded(p) ? chartColors.excluded : pointUsage(p) === false ? chartColors.muted : chartColors.blue), symbol: points.map((p) => isExcluded(p) ? "x" : "circle"), size: 8, line: { color: "#fff", width: .8 } }, name: points.some(isComptonFit) ? "标定点" : "真实能峰", hovertemplate: "%{text}<br>横坐标 %{x:.3f}<br>纵坐标 %{y:.3f}<extra></extra>" });
   if (state.point && points.some((p) => p.id === state.point.id)) traces.push({ type: "scatter", mode: "markers", x: [x(state.point)], y: [y(state.point)], customdata: [state.point.id], marker: { size: 13, color: "rgba(0,0,0,0)", line: { color: chartColors.fit, width: 2 } }, hoverinfo: "skip", name: "当前选中" });
-  await Plotly.react(plotTarget($("surface-chart")), traces, basicPlotLayout(l3 ? "校正峰位 / ADC" : "已知能量 / keV", l3 ? "能量 / keV" : "校正峰位 / ADC", { uirevision: `${state.run.id}-${state.layer}-${state.channel}-${scale}`, xaxis: { ...axisStyle, type: scale, dtick: scale === "log" ? "D2" : undefined, title: { text: "校正峰位 / ADC", standoff: 7 }, exponentformat: "power" }, yaxis: { ...axisStyle, type: scale, dtick: scale === "log" ? "D2" : undefined, title: { text: "能量 / keV", standoff: 7 }, exponentformat: "power" } }), plotConfig); if (context !== plotContext()) return; bindEcClicks($("surface-chart"));
+  await Plotly.react(plotTarget($("surface-chart")), traces, basicPlotLayout(l3 ? "校正峰位 / ADC" : "已知能量 / keV", l3 ? "能量 / keV" : "校正峰位 / ADC", { uirevision: `${state.run.id}-${state.layer}-${state.channel}-${scale}`, xaxis: { ...axisStyle, type: scale, dtick: scale === "log" ? "D2" : undefined, title: { text: adcAxis, standoff: 7 }, exponentformat: "power" }, yaxis: { ...axisStyle, type: scale, dtick: scale === "log" ? "D2" : undefined, title: { text: energyAxis, standoff: 7 }, exponentformat: "power" } }), plotConfig); if (context !== plotContext()) return; bindEcClicks($("surface-chart"));
   if (context !== plotContext()) return;
   const showResidual = l3 && $("ec-detail-mode").value === "residual";
-  const secondary = [{ type: "scatter", mode: "markers", x: points.map((p) => p.E), y: points.map((p) => showResidual ? p.residual_percent ?? (ecPrediction(p) === null ? null : 100 * (ecPrediction(p) - p.E) / p.E) : p.resolution), customdata: points.map((p) => p.id), text: points.map((p) => `${p.stem} · ${number(p.E, 3)} keV<br>${ecPointStatus(p)}`), marker: { color: points.map((p) => isExcluded(p) ? chartColors.excluded : pointUsage(p) === false ? chartColors.muted : chartColors.blue), symbol: points.map((p) => isExcluded(p) ? "x" : "circle"), size: 7 }, hovertemplate: "%{text}<br>%{y:.4f}%<extra></extra>" }];
+  const secondary = [{ type: "scatter", mode: "markers", x: points.map((p) => p.E), y: points.map((p) => showResidual ? p.residual_percent ?? (ecPrediction(p) === null ? null : 100 * (ecPrediction(p) - p.E) / p.E) : p.resolution), customdata: points.map((p) => p.id), text: points.map((p) => `${p.stem} · ${ecEnergyText(p)}<br>${ecPointStatus(p)}`), marker: { color: points.map((p) => isExcluded(p) ? chartColors.excluded : pointUsage(p) === false ? chartColors.muted : chartColors.blue), symbol: points.map((p) => isExcluded(p) ? "x" : "circle"), size: 7 }, hovertemplate: "%{text}<br>%{y:.4f}%<extra></extra>" }];
   if (!showResidual && data.resolution_curve?.x?.length) secondary.unshift({ type: "scatter", mode: "lines", x: data.resolution_curve.x, y: data.resolution_curve.y, line: { color: chartColors.fit, width: 1.6 }, hoverinfo: "skip" });
-  await Plotly.react(plotTarget($("residual-chart")), secondary, basicPlotLayout("能量 / keV", showResidual ? "能量残差 / %" : "分辨率 / %", { margin: { l: 65, r: 25, t: 10, b: 42 }, uirevision: `${state.run.id}-${state.layer}-${state.channel}-${scale}-${showResidual}`, xaxis: { ...axisStyle, type: scale, dtick: scale === "log" ? "D2" : undefined, title: { text: "能量 / keV", standoff: 7 }, exponentformat: "power" }, yaxis: { ...axisStyle, type: "linear", title: { text: showResidual ? "能量残差 / %" : "分辨率 / %" }, zeroline: true, zerolinecolor: "#9daab6" } }), plotConfig); if (context !== plotContext()) return; bindEcClicks($("residual-chart"));
+  await Plotly.react(plotTarget($("residual-chart")), secondary, basicPlotLayout("能量 / keV", showResidual ? "能量残差 / %" : "分辨率 / %", { margin: { l: 65, r: 25, t: 10, b: 42 }, uirevision: `${state.run.id}-${state.layer}-${state.channel}-${scale}-${showResidual}`, xaxis: { ...axisStyle, type: scale, dtick: scale === "log" ? "D2" : undefined, title: { text: energyAxis, standoff: 7 }, exponentformat: "power" }, yaxis: { ...axisStyle, type: "linear", title: { text: showResidual ? "能量残差 / %" : "分辨率 / %" }, zeroline: true, zerolinecolor: "#9daab6" } }), plotConfig); if (context !== plotContext()) return; bindEcClicks($("residual-chart"));
   if (context !== plotContext()) return;
-  $("surface-caption").textContent = "";
+  $("surface-caption").textContent = plasticCalibration
+    ? `高能刻度 · ${data.params.n_source_spectra} 份源谱 · R² ${number(data.params.rsquared, 4)} · 未作温偏校正`
+    : "";
   $("point-count").textContent = `${points.filter(isUsed).length} / ${points.length} 参与 L3`;
   $("residual-metric").textContent = "";
   renderEcParams();
@@ -2071,7 +2086,8 @@ async function selectEcPoint(point) {
   displayWindowValue("window-lo", override?.lo ?? spectrum.lo ?? fit.lo ?? point.lo ?? ""); displayWindowValue("window-hi", override?.hi ?? spectrum.hi ?? fit.hi ?? point.hi ?? "");
   $("window-status").textContent = (state.run.pending_ec_windows || []).includes(point.id) || point.pending_window ? "待重拟合" : spectrum.fit ? "" : "未拟合";
   const holder = clear($("spectrum-params"));
-  if (!raw) for (const [label, value] of [["峰位 / ADC", `${number(fit.center, 3)} ± ${number(fit.center_err, 3)}`], ["σ / ADC", number(fit.sigma, 3)], [nativeContract() ? "约化 χ²" : "R²", number(nativeContract() ? (fit.redchi ?? fit.chi2_reduced ?? fit.fit_quality?.redchi) : fit.rsquared, 5)], ["拟合模型", fit.fit_mode || "—"]]) { const item = node("div", "param-item"); item.append(node("span", "", label), node("strong", "", value)); holder.append(item); }
+  if (!raw) for (const [label, value] of [[isComptonFit(fit) ? "康普顿边 / ADC" : "峰位 / ADC", `${number(fit.center, 3)} ± ${number(fit.center_err, 3)}`], [isComptonFit(fit) ? "展宽 σ / ADC" : "σ / ADC", number(fit.sigma, 3)], [nativeContract() ? "约化 χ²" : "R²", number(nativeContract() ? (fit.redchi ?? fit.chi2_reduced ?? fit.fit_quality?.redchi) : fit.rsquared, 5)], ["拟合模型", isComptonFit(fit) ? "Klein–Nishina · 高斯展宽" : fit.fit_mode || "—"]]) { const item = node("div", "param-item"); item.append(node("span", "", label), node("strong", "", value)); holder.append(item); }
+  if (!raw && isComptonFit(fit)) for (const [label, value] of [["γ 能量 / keV", ecLineEnergy(fit)], ["康普顿边能量 / keV", fit.edge_energy_keV ?? fit.E]]) { const item = node("div", "param-item"); item.append(node("span", "", label), node("strong", "", number(value, 3))); holder.append(item); }
   if (!raw && nativeContract()) for (const [label,value] of [["主谱曝光 / s",fit.primary_exposure_s],["本底曝光 / s",fit.background_exposure_s]]) {
     const item=node("div","param-item"); item.append(node("span","",label),node("strong","",number(value,3))); holder.append(item);
   }

@@ -60,6 +60,13 @@ def _response_payload(state):
     return detector_identity(state["payload"], state.get("dataset"), state.get("acquisition_preset"))
 
 
+def _response_config(state):
+    if str(_response_payload(state)).upper() not in ("10B", "11B"):
+        return {}
+    profile = load_profile(state["acquisition"]) if state.get("acquisition") else {}
+    return profile.get("fitting", {}).get("plastic_compton", {})
+
+
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -281,7 +288,7 @@ class Workbench(LayerInputRouting):
             if source is None:
                 raise ValueError("放射源谱不存在")
             old_lines = {f"{line['energy_keV']:g}": line for line in source["lines"]}
-            supported = photopeak_channels(_response_payload(state))
+            supported = photopeak_channels(_response_payload(state), _response_config(state))
             changed_points, active_points = set(), set()
             for line in updated["lines"]:
                 energy = f"{line['energy_keV']:g}"
@@ -1137,7 +1144,7 @@ class Workbench(LayerInputRouting):
     @staticmethod
     def _expected_ec_points(state, energy, records):
         """The configured input defines coverage, including points not fitted yet."""
-        supported = photopeak_channels(_response_payload(state))
+        supported = photopeak_channels(_response_payload(state), _response_config(state))
         peak_set = state.get("config", {}).get("ec_peak_sets", {}).get(energy)
         if peak_set is not None:
             return {f"{state['payload']}:ec:{energy}:{ch}:{line['energy_keV']:g}"
@@ -1296,6 +1303,8 @@ class Workbench(LayerInputRouting):
                 if point is None:
                     raise ValueError("EC 能峰不存在")
                 config["ec_point_id"] = spec["point_id"]
+                if not config.get("only") and point.get("source") == "src" and point.get("l1_stem"):
+                    config["only"] = [point["l1_stem"]]
                 if "bin_width" not in config and point.get("bin_width") is not None:
                     config.update(peak_job_settings(layer, {"bin_width": point["bin_width"]}))
             if bound_data and layer in ("TB_L1", "EC_L2"):
@@ -1321,7 +1330,8 @@ class Workbench(LayerInputRouting):
                 pending = state.get("dirty_scopes", {}).get(layer) or {}
                 required_channels = pending.get("channels")
                 if required_channels is None:
-                    required_channels = photopeak_channels(_response_payload(state))
+                    required_channels = photopeak_channels(_response_payload(state),
+                                                          _response_config(state) if layer == "EC_L3" else None)
                 config["fit_channels"] = sorted(set(config["fit_channels"]) | set(required_channels))
             if layer == "EC_L2" and state.get("pending_ec_l0"):
                 pending = state["pending_ec_l0"]
@@ -2096,7 +2106,7 @@ class Workbench(LayerInputRouting):
             result["excluded"] = point_id in state["config"].get("ec_excluded", [])
         else:
             raise ValueError("请选择 EC 层及有效能峰")
-        if reason := unsupported_spectral_model(_response_payload(state), channel):
+        if reason := unsupported_spectral_model(_response_payload(state), channel, _response_config(state)):
             result.update(unsupported_spectral_model=reason)
             if layer in ("EC_L2", "EC_L3"):
                 result.update(fit=None, curve=None)
@@ -2201,6 +2211,8 @@ class Workbench(LayerInputRouting):
                     )
         state.update(
             analysis_contract=(adapter.acquisition or {}).get("analysis_contract"),
+            spectral_models={"plastic_compton": adapter.response_config().get("enabled") is True,
+                             "plastic_tb_correction": adapter.response_config().get("plastic_tb_correction")},
             contract_stages={name: {**stages[internal], "processor_operation": internal}
                              for name, internal in CONTRACT_LAYERS.items()}
             if (adapter.acquisition or {}).get("analysis_contract") == "cali_proc@0.5" else None,

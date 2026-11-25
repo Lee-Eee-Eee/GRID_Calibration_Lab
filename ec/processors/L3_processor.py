@@ -1,6 +1,7 @@
 """能量标定(EC)处理 - L3层处理器。"""
 
 import copy
+from collections import Counter
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -45,10 +46,11 @@ def _number(value):
 class ECL3Processor:
     """EC L3层处理器 - 能量标定与分辨率拟合。每个通道独立。"""
 
-    def __init__(self, payload_name: str, product_root: Path, *, response_payload: str | None = None,
+    def __init__(self, payload_name: str, product_root: Path, *, response_payload: str | None = None, response_config: dict | None = None,
                  analysis_contract: str | None = None, analysis_config: dict | None = None):
         self.payload_name = payload_name
         self.response_payload = response_payload or payload_name
+        self.response_config = response_config or {}
         self.layout = DataLayout(product_root, payload_name)
         self.analysis_contract = analysis_contract
         self.analysis_config = analysis_config or {}
@@ -88,7 +90,7 @@ class ECL3Processor:
             for row in fit_data_all:
                 selected = peak_sets.get(self._energy_key(row))
                 if selected is not None and not any(
-                    np.isclose(row["E"], line["energy_keV"], rtol=1e-10, atol=1e-8) for line in selected["lines"]
+                    np.isclose(row.get("gamma_energy_keV", row["E"]), line["energy_keV"], rtol=1e-10, atol=1e-8) for line in selected["lines"]
                 ):
                     results["inactive_points"].append(self._point_id(row))
                 else:
@@ -103,16 +105,16 @@ class ECL3Processor:
                 raise ValueError("fit_channels must contain physical channels 0–3")
             previous, previous_meta, previous_source = self._previous_models() if cfg.get("fit_channels") is not None else ({}, {}, None)
             reused = {ch: row for ch, row in previous.items() if ch not in requested
-                      and not unsupported_spectral_model(self.response_payload, ch)}
+                      and not unsupported_spectral_model(self.response_payload, ch, self.response_config)}
             recomputed = {ch for ch in range(4) if ch not in reused
-                          and not unsupported_spectral_model(self.response_payload, ch)}
+                          and not unsupported_spectral_model(self.response_payload, ch, self.response_config)}
             if self.analysis_contract and recomputed:
                 self._validate_native_bindings([row for row in fit_data_all if row["channel"] in recomputed], results)
                 if reused:
                     results["reference_by_channel"] = {
                         str(ch): copy.deepcopy((previous_meta.get("reference_by_channel") or {}).get(
                             str(ch), previous_meta.get("reference"))) if ch in reused else copy.deepcopy(results["reference"])
-                        for ch in range(4) if not unsupported_spectral_model(self.response_payload, ch)
+                        for ch in range(4) if not unsupported_spectral_model(self.response_payload, ch, self.response_config)
                     }
                     retained = [row for row in (previous_meta.get("inputs") or []) if row.get("channel") in reused]
                     results["inputs"] = retained + results.get("inputs", [])
@@ -122,7 +124,7 @@ class ECL3Processor:
             ts = get_timestamp()
 
             for ch in range(4):
-                if unsupported_spectral_model(self.response_payload, ch):
+                if unsupported_spectral_model(self.response_payload, ch, self.response_config):
                     results["calibration_params"][str(ch)] = _empty_channel_result(ch)
                     continue
                 if ch in reused:
@@ -157,6 +159,8 @@ class ECL3Processor:
                 try:
                     if self.analysis_contract:
                         self._fit_channel_native(ch, ch_data, ts, cfg, results)
+                    elif ch == 3 and self.response_config.get("enabled") and self.response_config.get("plastic_tb_correction") == "uncorrected":
+                        self._fit_plastic_high(ch, ch_data, ch_data_raw, ts, results)
                     else:
                         self._fit_channel(ch, ch_data, ch_data_raw, ts, e_cut, results)
                     results["channels_updated"].append(ch)
@@ -398,6 +402,41 @@ class ECL3Processor:
         fig.savefig(path, dpi=150)
         plt.close(fig)
 
+    def _fit_plastic_high(self, ch, ch_data, ch_data_raw, ts, results):
+        from lmfit.models import LinearModel
+
+        edges = [row for row in ch_data if row.get("fit_mode") == "compton_kn"]
+        groups = Counter(row["file"] for row in edges)
+        if len(groups) < 2:
+            raise ValueError("Plastic high-energy calibration needs at least two independent source spectra")
+        adc = np.array([row["center"] for row in edges])
+        energy = np.array([row["E"] for row in edges])
+        weights = [1 / np.sqrt(groups[row["file"]]) for row in edges]
+        line = LinearModel()
+        fit = line.fit(energy, line.guess(energy, x=adc), x=adc, weights=weights)
+        slope, intercept = [float(fit.params[name].value) for name in ("slope", "intercept")]
+        if slope <= 0 or np.ptp(energy) <= 0:
+            raise ValueError("Plastic high-energy calibration is not increasing")
+        residual = energy - fit.best_fit
+        points = [{"energy_keV": float(row["E"]), "center_ADC": float(row["center"]),
+                   "gamma_energy_keV": row["gamma_energy_keV"], "point_id": self._point_id(row),
+                   "residual_keV": float(error), "source_group": row["file"]}
+                  for row, error in zip(edges, residual, strict=True)]
+        params = _empty_channel_result(ch)
+        params.update(EC_high=[0., slope, intercept], calibration_model="compton_edges_linear",
+                      energy_quantity="electron_deposited_keV", correction="uncorrected",
+                      energy_domain_keV=[float(energy.min()), float(energy.max())],
+                      adc_domain=[float(adc.min()), float(adc.max())],
+                      n_points=len(edges), n_source_spectra=len(groups), calibration_points=points,
+                      rsquared=1 - float(np.sum(residual**2) / np.sum((energy - energy.mean())**2)),
+                      residual_rms_keV=float(np.sqrt(np.mean(residual**2))))
+        results["calibration_params"][str(ch)] = params
+        results["warnings"].append(f"CH{ch}: high-energy Compton calibration uses uncorrected ADC; no low-energy or resolution model is published")
+        figure = self.layout.get_ec_l3_figure(f"{ts}_{self.payload_name}_ecfit_ch{ch}.l3.png")
+        self._plot_ec_fit(ch, edges, ch_data_raw, fit, 0., figure)
+        results["output_figures"].append(figure.name)
+        write_json(self.layout.get_ec_l3_json(f"{ts}_{self.payload_name}_ec_coef_ch{ch}.l3.json"), params)
+
     def _fit_channel(self, ch, ch_data, ch_data_raw, ts, e_cut, results):
         # Error vectors remain part of the schema even when a segment
         # has too few points and its coefficient vector is null.
@@ -457,6 +496,18 @@ class ECL3Processor:
         else:
             ch_result["resolution_high"] = None
 
+        if all_ec_result is not None:
+            predicted = np.polyval(ch_result["EC_low"], centers)
+            total = float(np.sum((energies - energies.mean())**2))
+            ch_result["rsquared"] = 1 - float(np.sum((energies - predicted)**2)) / total if total > 0 else None
+            ch_result["n_points"] = len(ch_data)
+            ch_result["energy_quantity"] = "electron_deposited_keV" if any(row.get("fit_mode") == "compton_kn" for row in ch_data) else "photon_keV"
+            ch_result["calibration_points"] = [
+                {"energy_keV": float(row["E"]), "center_ADC": float(row["center"]),
+                 "center_std_ADC": float(row["center_err"]), "point_id": self._point_id(row),
+                 "gamma_energy_keV": row.get("gamma_energy_keV")}
+                for row in ch_data
+            ]
         results["calibration_params"][str(ch)] = ch_result
 
         ec_fig_path = self.layout.get_ec_l3_figure(f"{ts}_{self.payload_name}_ecfit_ch{ch}.l3.png")
@@ -481,7 +532,7 @@ class ECL3Processor:
 
     def _point_id(self, row: dict[str, Any]) -> str:
         stem = self._energy_key(row)
-        return f"{self.payload_name}:ec:{stem}:{int(row['channel'])}:{float(row['E']):g}"
+        return f"{self.payload_name}:ec:{stem}:{int(row['channel'])}:{float(row.get('gamma_energy_keV', row['E'])):g}"
 
     @staticmethod
     def _energy_key(row):
@@ -512,6 +563,7 @@ class ECL3Processor:
                         continue
                     rows.append({
                         "E": _number(rec.get("E")),
+                        **{key: rec[key] for key in ("gamma_energy_keV", "edge_energy_keV", "fit_mode") if key in rec},
                         "center": _number(rec.get("center")),
                         "center_err": _number(rec.get("center_err")),
                         "sigma": _number(rec.get("sigma")),
@@ -754,7 +806,7 @@ class ECL3Processor:
         if ec_result is not None and len(all_centers) > 0:
             adc_fit = np.linspace(np.min(all_centers), np.max(all_centers), 200)
             e_fit = ec_result.eval(x=adc_fit)
-            ax.plot(adc_fit, e_fit, "r-", lw=2.0, zorder=10, label="quadratic fit")
+            ax.plot(adc_fit, e_fit, "r-", lw=2.0, zorder=10, label="energy fit")
             e_pred = ec_result.eval(x=all_centers)
             ss_res = np.sum((all_E - e_pred) ** 2)
             ss_tot = np.sum((all_E - np.mean(all_E)) ** 2)
@@ -763,7 +815,7 @@ class ECL3Processor:
         ax.set_xscale("log")
         ax.set_yscale("log")
         ax.set_xlabel("ADC")
-        ax.set_ylabel("Energy (keV)")
+        ax.set_ylabel("Deposited energy (keV)" if any(d.get("fit_mode") == "compton_kn" for d in ch_data) else "Energy (keV)")
         ax.set_ylim(10.0, 1500.0)
         ax.set_title(f"{self.payload_name} CH{ch} Energy Calibration  (R²={r2:.4f}, {len(ch_data)}/{len(ch_data_raw)} pts)")
         ax.legend(fontsize=8, loc="upper left")

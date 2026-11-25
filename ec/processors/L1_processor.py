@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ...common.spectral_models import unsupported_spectral_model
+from ...common.spectral_models import compton_enabled, unsupported_spectral_model
 from ...common.utils import (
     DataLayout,
     get_timestamp,
@@ -29,10 +29,15 @@ class ECL1Processor:
     REF_TEMP = 25.0
     REF_BIAS = 28.5
 
-    def __init__(self, payload_name: str, product_root: Path, *, response_payload: str | None = None,
+    def __init__(self, payload_name: str, product_root: Path, *, response_payload: str | None = None, response_config: dict | None = None,
                  analysis_contract: str | None = None, analysis_config: dict | None = None):
         self.payload_name = payload_name
         self.response_payload = response_payload or payload_name
+        self.response_config = response_config or {}
+        self.uncorrected_channels = (
+            (3,) if compton_enabled(self.response_payload, 3, self.response_config)
+            and self.response_config.get("plastic_tb_correction") == "uncorrected" else ()
+        )
         self.layout = DataLayout(product_root, payload_name)
         self.analysis_contract = analysis_contract
         bundle = analysis_config or {}
@@ -58,7 +63,7 @@ class ECL1Processor:
             "skipped_channels": [
                 {"channel": ch, "reason": reason}
                 for ch in range(4)
-                if (reason := unsupported_spectral_model(self.response_payload, ch))
+                if (reason := unsupported_spectral_model(self.response_payload, ch, self.response_config))
             ],
         }
 
@@ -82,6 +87,9 @@ class ECL1Processor:
             "mapping": "constant" if self.analysis_contract else "legacy",
             "analysis_contract": self.analysis_contract,
         }
+        if self.uncorrected_channels:
+            binding["uncorrected_channels"] = list(self.uncorrected_channels)
+            results["uncorrected_channels"] = list(self.uncorrected_channels)
 
         parquet_dir = self.layout.get_ec_l0_dir() / "parquet"
         if not parquet_dir.exists():
@@ -91,34 +99,40 @@ class ECL1Processor:
         bkg_re = re.compile(r"^src_bkg_(?P<min>\d+(?:\.\d+)?)m\.l0\.parquet$")
 
         source_spec_map: dict[str, list[Any]] = {}
+        configured_sources = self.response_config.get("enabled") is True
+        source_backgrounds = self.response_config.get("source_backgrounds", {}) if configured_sources else {}
         selected = set(only_stems) if only_stems is not None else None
         for spec in config.source_specs:
             source_spec_map.setdefault(spec.name, []).append(spec)
 
-        bkg_stem: str | None = None
         def is_background(path):
-            return bool(bkg_re.fullmatch(path.name)) or bool(self.analysis_contract and path.name.startswith("src_bkg_"))
+            return bool(bkg_re.fullmatch(path.name)) or bool((self.analysis_contract or configured_sources) and path.name.startswith("src_bkg_"))
+        choices = []
         needs_background = selected is None or any(stem.startswith("src_") for stem in selected)
         if needs_background:
             candidates = [pf for pf in sorted(parquet_dir.glob("src_bkg_*.l0.parquet")) if is_background(pf)]
             explicit = [pf for pf in candidates if selected is not None and pf.name.removesuffix(".l0.parquet") in selected]
-            configured = ([] if self.analysis_contract else [pf for pf in candidates
-                          if f"{float(bkg_re.fullmatch(pf.name).group('min')):g}" == f"{float(config.bkg_exposure_minutes):g}"])
-            choices = explicit or configured or candidates
-            if len(choices) > 1:
+            if configured_sources:
+                required = {background for source, background in source_backgrounds.items()
+                            if selected is None or source in selected}
+                choices = [pf for pf in candidates if pf.name.removesuffix(".l0.parquet") in required or pf in explicit]
+            else:
+                configured = ([] if self.analysis_contract else [pf for pf in candidates
+                              if f"{float(bkg_re.fullmatch(pf.name).group('min')):g}" == f"{float(config.bkg_exposure_minutes):g}"])
+                choices = explicit or configured or candidates
+            if len(choices) > 1 and not configured_sources:
                 raise ValueError("Multiple EC backgrounds found; select one background exposure before correction")
-            if choices:
-                bkg_stem = choices[0].name.removesuffix(".l0.parquet")
 
-        bkg_df_corrected: pd.DataFrame | None = None
-        if bkg_stem:
-            bkg_path = parquet_dir / f"{bkg_stem}.l0.parquet"
+        corrected_backgrounds = set()
+        for bkg_path in choices:
+            bkg_stem = bkg_path.name.removesuffix(".l0.parquet")
             try:
                 df_bkg, input_quality = validated_events(self._read_input(bkg_path))
                 df_bkg = self._with_conditions(df_bkg, bkg_path)
                 bkg_df_corrected = self._apply_correction(df_bkg, tb_params)
                 acquisition = self._l0_acquisition(bkg_path)
-                duration = None if self.analysis_contract else float(bkg_re.fullmatch(bkg_path.name).group("min"))
+                match = bkg_re.fullmatch(bkg_path.name)
+                duration = float(match.group("min")) if match and not self.analysis_contract else None
                 if duration is not None and f"{duration:g}" == f"{float(config.bkg_exposure_minutes):g}":
                     duration = config.bkg_exposure_minutes
                 duration = acquisition.get("observation", {}).get("exposure_minutes", duration)
@@ -137,6 +151,7 @@ class ECL1Processor:
                                            "input_quality": input_quality,
                                            "parquet": bkg_out_path.name, "acquisition": acquisition})
                 results["n_processed"] += 1
+                corrected_backgrounds.add(bkg_stem)
                 print(f"EC L1: bkg {bkg_stem}_corr ({len(bkg_df_corrected)} pulses)")
             except Exception as exc:
                 results["errors"].append({"file": str(bkg_path), "error": str(exc)})
@@ -151,14 +166,15 @@ class ECL1Processor:
 
             src_match = src_re.match(parquet_file.name)
             observation = read_parquet_metadata(parquet_file, "acquisition").get("observation", {})
-            native_source = observation.get("source_name", observation.get("source")) if self.analysis_contract else None
+            native_source = observation.get("source_name", observation.get("source")) if self.analysis_contract or configured_sources else None
             if src_match or native_source:
                 source_name = native_source or src_match.group("name")
                 source_candidates = source_spec_map.get(source_name, [])
                 spec = (source_candidates[0] if self.analysis_contract and len(source_candidates) == 1 else
                         next((candidate for candidate in source_candidates
-                             if src_match and candidate.exposure_minutes is not None
-                             and f"{float(candidate.exposure_minutes):g}" == f"{float(src_match.group('min')):g}"), None))
+                             if candidate.exposure_minutes is not None
+                             and (observation.get("exposure_minutes") if configured_sources else src_match and src_match.group("min")) is not None
+                             and f"{float(candidate.exposure_minutes):g}" == f"{float(observation['exposure_minutes'] if configured_sources else src_match.group('min')):g}"), None))
                 if spec is None and len(source_candidates) == 1:
                     spec = source_candidates[0]
                 if spec is None:
@@ -175,6 +191,13 @@ class ECL1Processor:
 
             try:
                 df_l0, input_quality = validated_events(self._read_input(parquet_file))
+                source_background = source_backgrounds.get(stem) if configured_sources and spec is not None else None
+                if configured_sources and spec is not None:
+                    if source_background not in corrected_backgrounds:
+                        raise ValueError(f"Source {stem} requires its mapped background {source_background}")
+                    channels = observation.get("channels")
+                    if channels is not None:
+                        df_l0 = df_l0[df_l0["channel"].isin(channels)].copy()
                 df_l0 = self._with_conditions(df_l0, parquet_file)
                 df_l1 = self._apply_correction(df_l0, tb_params)
                 acquisition = self._l0_acquisition(parquet_file)
@@ -190,7 +213,9 @@ class ECL1Processor:
                 if spec is not None:
                     file_metadata["source_name"] = spec.name
                     file_metadata["peak_energies_keV"] = list(spec.peak_energies_keV)
-                    duration = None if self.analysis_contract else float(src_match.group("min"))
+                    if configured_sources:
+                        file_metadata["background_stem"] = source_background
+                    duration = float(src_match.group("min")) if src_match and not self.analysis_contract else None
                     if duration is not None and f"{duration:g}" == f"{float(spec.exposure_minutes):g}":
                         duration = spec.exposure_minutes
                     file_metadata["exposure_minutes"] = acquisition.get("observation", {}).get("exposure_minutes", duration)
@@ -273,11 +298,13 @@ class ECL1Processor:
             raise ValueError(f"Invalid TB L2 json format: {tb_l2_json_path}")
 
         out: dict[int, dict[str, float]] = {}
+        required = set(range(4)) - set(self.uncorrected_channels)
+        required = {ch for ch in required if not unsupported_spectral_model(self.response_payload, ch, self.response_config)}
         for i, row in enumerate(rows):
             if not isinstance(row, dict):
                 continue
             ch = int(row["channel"]) if "channel" in row else i
-            if unsupported_spectral_model(self.response_payload, ch):
+            if ch not in required:
                 continue
             G0 = float(row.get("G0", 0.0))
             if G0 == 0.0:
@@ -289,7 +316,6 @@ class ECL1Processor:
                 "b": float(row["b"]),
                 "c": float(row["c"]),
             }
-        required = {ch for ch in range(4) if not unsupported_spectral_model(self.response_payload, ch)}
         if set(out) != required:
             raise ValueError(f"Incomplete TB parameters in {tb_l2_json_path}")
         return out
@@ -317,10 +343,13 @@ class ECL1Processor:
         amp_corr = np.full_like(amp_arr, np.nan, dtype=float)
 
         for ch in range(4):
-            if unsupported_spectral_model(self.response_payload, ch):
+            if unsupported_spectral_model(self.response_payload, ch, self.response_config):
                 continue
             mask = ch_arr == ch
             if not np.any(mask):
+                continue
+            if ch in self.uncorrected_channels:
+                amp_corr[mask] = amp_arr[mask]
                 continue
             params = tb_params[ch]
             current_gain = self._gain_temp_bias_model(temp_arr[mask], bias_arr[mask], params)

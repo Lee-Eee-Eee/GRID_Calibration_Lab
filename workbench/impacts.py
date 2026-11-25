@@ -351,8 +351,17 @@ def configuration_impact(old_profile, new_profile, state=None, *, old_inventory=
             elif not any("EC_L2" in plan["layers"] for plan in plans):
                 add("EC_L2", "能线与本底映射", stems=stems)
 
-    if _clean(old.get("fitting", {})) != _clean(new.get("fitting", {})):
+    old_fitting, new_fitting = old.get("fitting", {}), new.get("fitting", {})
+    if _clean({key: value for key, value in old_fitting.items() if key != "plastic_compton"}) != _clean(
+        {key: value for key, value in new_fitting.items() if key != "plastic_compton"}
+    ):
         add("TB_L1", "TB 分箱与寻峰设置")
+    old_plastic, new_plastic = old_fitting.get("plastic_compton", {}), new_fitting.get("plastic_compton", {})
+    correction_fields = ("enabled", "plastic_tb_correction", "source_backgrounds")
+    if any(old_plastic.get(key) != new_plastic.get(key) for key in correction_fields):
+        add("EC_L1", "塑闪通道或源本底绑定")
+    elif _clean(old_plastic) != _clean(new_plastic):
+        add("EC_L2", "塑闪谱模型设置", channels=[3])
 
     configs_old, configs_new = old.get("analysis_config", {}), new.get("analysis_config", {})
     for config_name, start, label in (("tb_l2", "TB_L2", "TB 曲面设置"), ("ec_l2", "EC_L3", "EC 刻度与分辨率设置")):

@@ -290,6 +290,23 @@ def validate_profile(profile: dict) -> dict:
         raise ValueError("stable_bias_tolerance 必须为正数")
     if "fitting" in normalized:
         normalized["fitting"]["tb_histogram"] = tb_histogram_config(normalized)
+        plastic = normalized["fitting"].get("plastic_compton")
+        if plastic is not None:
+            if not isinstance(plastic, dict) or type(plastic.get("enabled")) is not bool:
+                raise ValueError("plastic_compton 必须包含布尔值 enabled")
+            if plastic.get("channels", [3]) != [3]:
+                raise ValueError("plastic_compton 仅适用于物理 CH3")
+            if "compton_min_gamma_keV" in plastic:
+                plastic["compton_min_gamma_keV"] = _number(plastic["compton_min_gamma_keV"], "康普顿模型最低 γ 能量", positive=True)
+            if plastic.get("plastic_tb_correction") not in (None, "uncorrected"):
+                raise ValueError("plastic_tb_correction 仅支持 uncorrected 或省略")
+            mapping = plastic.get("source_backgrounds", {})
+            if not isinstance(mapping, dict) or any(
+                not re.fullmatch(r"src_(?!bkg_)[A-Za-z0-9_.-]+", key)
+                or not isinstance(value, str) or not re.fullmatch(r"src_bkg_[A-Za-z0-9_.-]+", value)
+                for key, value in mapping.items()
+            ):
+                raise ValueError("source_backgrounds 须为采集源 stem 到本底 stem 的映射")
     conditions = parser.get("conditions")
     if not isinstance(conditions, dict) or conditions.get("mode") not in (
         "hk",
@@ -461,7 +478,7 @@ def _normal_row(row: dict, root: Path, profile: dict, *, from_manifest=False) ->
                 raise ValueError(f"未知曝光时间单位 {unit}")
             exposure *= 60 if unit in ("h", "hour", "hours") else 1 / 60 if unit in ("s", "sec") else 1
         result["exposure_minutes"] = _number(exposure, "曝光分钟", positive=True) if exposure is not None else None
-        if native_contract:
+        if native_contract or profile.get("fitting", {}).get("plastic_compton", {}).get("enabled"):
             identity = result.get("acquisition_id") or Path(result["event"]).name
             canonical = result.get("stem") or f"src_{result['source']}_{identity}"
             if not canonical.startswith(f"src_{result['source']}_"):
@@ -580,7 +597,15 @@ def discover(raw_root: Path | str, profile: dict) -> dict:
     # an event/hk under conflicting observation metadata.
     conflicts = set()
     background_rows = [index for index, row in enumerate(rows) if row["kind"] == "background"]
-    if len(background_rows) > 1:
+    response = profile.get("fitting", {}).get("plastic_compton", {})
+    background_mapping = response.get("source_backgrounds", {}) if response.get("enabled") else {}
+    if background_mapping:
+        available = {rows[index]["stem"] for index in background_rows}
+        for index, row in enumerate(rows):
+            if row["kind"] == "source" and background_mapping.get(row["stem"]) not in available:
+                errors.append(f"源 {row['stem']} 缺少明确配对的本底")
+                conflicts.add(index)
+    if len(background_rows) > 1 and not background_mapping:
         conflicts.update(background_rows)
         errors.append(
             "发现多个发射源本底；当前处理器需要唯一全局本底，请使用映射清单明确选择一个 background 文件对"

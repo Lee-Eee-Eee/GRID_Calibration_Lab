@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,7 @@ from scipy.signal import savgol_filter
 
 from ...common.cali_contract import source_peak_entries
 from ...common.peak_finding import detect_photopeak, detect_photopeak_for_fit, fit_quality
-from ...common.spectral_models import pending_peak_record, photopeak_channels, unsupported_spectral_model
+from ...common.spectral_models import compton_enabled, pending_peak_record, photopeak_channels, unsupported_spectral_model
 from ...common.utils import (
     DataLayout,
     get_timestamp,
@@ -34,10 +35,11 @@ DISPLAY_BIN_MERGE = 3
 class ECL2Processor:
     """EC L2层处理器 - 兼容旧 X-ray 流程的背景扣除、拟合与绘图。"""
 
-    def __init__(self, payload_name: str, product_root: Path, *, response_payload: str | None = None,
+    def __init__(self, payload_name: str, product_root: Path, *, response_payload: str | None = None, response_config: dict | None = None,
                  analysis_contract: str | None = None, analysis_config: dict | None = None):
         self.payload_name = payload_name
         self.response_payload = response_payload or payload_name
+        self.response_config = response_config or {}
         self.layout = DataLayout(product_root, payload_name)
         self.analysis_contract = analysis_contract
         bundle = analysis_config or {}
@@ -75,7 +77,7 @@ class ECL2Processor:
         if not np.isfinite(energy) or energy <= 0:
             raise ValueError("Invalid only_point energy: require a finite positive value")
         channel = int(pieces[3])
-        if reason := unsupported_spectral_model(self.response_payload, channel):
+        if reason := unsupported_spectral_model(self.response_payload, channel, self.response_config):
             raise ValueError(reason)
         return pieces[2], channel, energy
 
@@ -90,12 +92,12 @@ class ECL2Processor:
             raise ValueError("bin_width must be finite and positive")
         only_point = self._only_point(cfg.get("only_point"))
         peak_sets = normalize_peak_sets(cfg.get("ec_peak_sets", {}))
-        selected_channels = cfg.get("fit_channels", list(photopeak_channels(self.response_payload)))
+        selected_channels = cfg.get("fit_channels", list(photopeak_channels(self.response_payload, self.response_config)))
         if not only_point and (not isinstance(selected_channels, (list, tuple)) or not selected_channels
                                or any(type(ch) is not int or ch not in range(4) for ch in selected_channels)):
             raise ValueError("fit_channels must contain channel numbers 0–3")
         selected_channels = ([only_point[1]] if only_point else
-                             sorted(set(selected_channels) & set(photopeak_channels(self.response_payload))))
+                             sorted(set(selected_channels) & set(photopeak_channels(self.response_payload, self.response_config))))
         if not selected_channels:
             raise ValueError("No supported photopeak channels were selected")
         if only_point and cfg.get("only_energies") is not None and only_point[0] not in cfg["only_energies"]:
@@ -114,8 +116,8 @@ class ECL2Processor:
             "outputs": [],
             "errors": [],
             "warnings": [],
-            "skipped_channels": [{"channel": ch, "reason": unsupported_spectral_model(self.response_payload, ch)}
-                                  for ch in range(4) if unsupported_spectral_model(self.response_payload, ch)],
+            "skipped_channels": [{"channel": ch, "reason": unsupported_spectral_model(self.response_payload, ch, self.response_config)}
+                                  for ch in range(4) if unsupported_spectral_model(self.response_payload, ch, self.response_config)],
         }
 
         parquet_dir = ec_l1_dir / "parquet"
@@ -127,15 +129,16 @@ class ECL2Processor:
 
         src_re = re.compile(r"^src_(?P<name>.+)_(?P<min>\d+(?:\.\d+)?)m_corr\.l1\.parquet$")
         bkg_re = re.compile(r"^src_bkg_(?P<min>\d+(?:\.\d+)?)m_corr\.l1\.parquet$")
+        configured_sources = self.response_config.get("enabled") is True
         def is_background(path):
-            return bool(bkg_re.fullmatch(path.name)) or bool(self.analysis_contract and path.name.startswith("src_bkg_"))
+            return bool(bkg_re.fullmatch(path.name)) or bool((self.analysis_contract or configured_sources) and path.name.startswith("src_bkg_"))
 
         bkg_df_global: Any | None = None
         bkg_file_global: str | None = None
         bkg_exposure: float | None = None
         selected_energies = [only_point[0]] if only_point else cfg.get("only_energies")
         needs_background = selected_energies is None or any(str(value).startswith("src_") for value in selected_energies)
-        if needs_background:
+        if needs_background and not configured_sources:
             candidates = [pf for pf in sorted(parquet_dir.glob("src_bkg_*_corr.l1.parquet")) if is_background(pf)]
             selected_background = cfg.get("background_stem")
             if selected_background is not None:
@@ -155,6 +158,7 @@ class ECL2Processor:
 
         grouped_by_energy: dict[str, dict[int, dict[str, Any]]] = {}
         input_evidence: dict[str, dict[str, Any]] = {}
+        backgrounds = {}
         selected_stems = set(cfg["only_stems"]) if cfg.get("only_stems") is not None else None
         requested_keys = {stem.rsplit("_ch", 1)[0] for stem in selected_stems or [] if not stem.startswith("src_")}
         if self.analysis_contract and selected_energies is None and requested_keys:
@@ -162,7 +166,7 @@ class ECL2Processor:
         for parquet_file in sorted(parquet_dir.glob("*_corr.l1.parquet")):
             if is_background(parquet_file):
                 continue
-            native_meta = read_parquet_metadata(parquet_file, "tb_correction") if self.analysis_contract else {}
+            native_meta = read_parquet_metadata(parquet_file, "tb_correction") if self.analysis_contract or configured_sources else {}
             native_source = native_meta.get("source_name")
             if only_point:
                 src_match = src_re.fullmatch(parquet_file.name)
@@ -181,7 +185,7 @@ class ECL2Processor:
                 src_match = src_re.match(parquet_file.name)
                 if src_match or native_source:
                     source_name = native_source or src_match.group("name")
-                    exposure_minutes = meta.get("exposure_minutes", None if self.analysis_contract else float(src_match.group("min")))
+                    exposure_minutes = meta.get("exposure_minutes", float(src_match.group("min")) if src_match and not self.analysis_contract else None)
                     peak_energies = meta.get("peak_energies_keV") or []
                     energy_key = f"src_{source_name}"
 
@@ -189,6 +193,8 @@ class ECL2Processor:
                         if int(ch) < 0 or int(ch) >= 4:
                             continue
                         df_ch = df[df["channel"] == ch].copy()
+                        if configured_sources:
+                            df_ch.attrs["exposure_seconds"] = self._exposure_seconds(meta, ch)
                         if len(df_ch) < 10:
                             continue
                         if int(ch) in grouped_by_energy.get(energy_key, {}):
@@ -210,6 +216,7 @@ class ECL2Processor:
                             "source_name": source_name,
                             "peak_energies_keV": list(peak_energies),
                             "exposure_minutes": exposure_minutes,
+                            "background_stem": meta.get("background_stem"),
                             "temp": temp_val,
                             "temp_err": temp_err,
                             "bias": bias_val,
@@ -287,7 +294,7 @@ class ECL2Processor:
                     if definition:
                         peak_energies = list(definition["energies_keV"])
                 if data_type == "src":
-                    if bkg_df_global is None:
+                    if bkg_df_global is None and not configured_sources:
                         raise ValueError(f"Source {source_name} requires an explicitly available corrected background")
                     if not peak_energies or not all(np.isfinite(float(value)) and float(value) > 0 for value in peak_energies):
                         raise ValueError(f"Configure finite positive peak energies for source {source_name}")
@@ -298,7 +305,7 @@ class ECL2Processor:
                     raise ValueError(f"only_point energy {only_point[2]:g} keV is not configured for {energy_key}")
 
                 for ch in selected_channels:
-                    if unsupported_spectral_model(self.response_payload, ch):
+                    if unsupported_spectral_model(self.response_payload, ch, self.response_config):
                         continue
                     signal = ch_map[ch]
                     temp_val = signal.get("temp", float("nan"))
@@ -306,8 +313,24 @@ class ECL2Processor:
                     bias_val = signal.get("bias", float("nan"))
                     bias_err = signal.get("bias_err", 0.0)
 
-                    if data_type == "src" and bkg_df_global is not None:
-                        bkg_df_ch = bkg_df_global[bkg_df_global["channel"] == ch].copy()
+                    background_file = bkg_file_global
+                    if data_type == "src":
+                        if configured_sources:
+                            background_stem = signal.get("background_stem")
+                            if not background_stem or not re.fullmatch(r"src_bkg_[A-Za-z0-9_.-]+", background_stem):
+                                raise ValueError(f"Source {signal['parquet']} requires a mapped corrected background")
+                            background_file = f"{background_stem}_corr.l1.parquet"
+                            if background_file not in backgrounds:
+                                background_path = parquet_dir / background_file
+                                frame, quality = validated_events(self._read_input(background_path))
+                                frame.attrs["crc_input_quality"] = quality
+                                backgrounds[background_file] = (frame, read_parquet_metadata(background_path, "tb_correction"))
+                            background_frame, background_meta = backgrounds[background_file]
+                            bkg_df_ch = background_frame[background_frame["channel"] == ch].copy()
+                            bkg_df_ch.attrs["exposure_seconds"] = self._exposure_seconds(background_meta, ch)
+                            bkg_exposure = bkg_df_ch.attrs["exposure_seconds"] / 60
+                        else:
+                            bkg_df_ch = bkg_df_global[bkg_df_global["channel"] == ch].copy()
                         bkg_ch = ch
                     else:
                         bkg_df_ch = None
@@ -320,7 +343,10 @@ class ECL2Processor:
                                         if np.isclose(float(energy), only_point[2], rtol=1e-10, atol=1e-8)]
                     prev_center: float | None = None
                     prev_energy: float | None = None
+                    compton_fits = {}
                     for peak_E in peaks_to_fit:
+                        compton = (data_type == "src" and compton_enabled(self.response_payload, ch, self.response_config)
+                                   and float(peak_E) >= float(self.response_config.get("compton_min_gamma_keV", 200)))
                         payload_line = next((line for line in source_lines
                                              if np.isclose(line["energy_keV"], float(peak_E), rtol=1e-10, atol=1e-8)),
                                             configured_analysis if data_type == "x" else {})
@@ -329,7 +355,7 @@ class ECL2Processor:
                                                 if np.isclose(line["energy_keV"], float(peak_E), rtol=1e-10, atol=1e-8)), {})
                         peak_window = None
                         window_source = "auto"
-                        if data_type == "src":
+                        if data_type == "src" and not compton:
                             peak_window = manual_windows.get(str(ch), {}).get(str(peak_E))
                             if peak_window is not None:
                                 window_source = "packaged"
@@ -358,8 +384,10 @@ class ECL2Processor:
                                 continue
                             peak_window = [lo, hi]
                             window_source = "manual"
-                        if peak_window is None and prev_center is not None and prev_energy is not None:
-                            center_guess = prev_center * (peak_E / prev_energy)
+                        if not compton and peak_window is None and prev_center is not None and prev_energy is not None:
+                            from ...common.compton import compton_edge_energy
+                            ratio = compton_edge_energy(peak_E) / compton_edge_energy(prev_energy) if compton else peak_E / prev_energy
+                            center_guess = prev_center * ratio
                             half_span = max(80.0, center_guess * 0.06)
                             peak_window = [center_guess - half_span, center_guess + half_span]
                             window_source = "energy_ratio"
@@ -387,33 +415,47 @@ class ECL2Processor:
                             peak_window = None
                             window_source = "auto"
                             manual_override = None
+                        if compton:
+                            detection_config["companion_energies_keV"] = [float(energy) for energy in peak_energies
+                                                                        if not np.isclose(energy, peak_E)]
                         if data_type == "src" and detection_config.get("expected_center") is not None:
+                            from ...common.compton import compton_edge_energy
                             anchor_energy = float(detection_config.pop("expected_energy_keV", min(peaks_to_fit)))
-                            detection_config["expected_center"] *= peak_E / anchor_energy
+                            detection_config["expected_center"] *= compton_edge_energy(peak_E) / compton_edge_energy(anchor_energy) if compton else peak_E / anchor_energy
                         elif prev_center is not None and prev_energy is not None:
-                            detection_config["expected_center"] = prev_center * (peak_E / prev_energy)
+                            from ...common.compton import compton_edge_energy
+                            detection_config["expected_center"] = prev_center * (compton_edge_energy(peak_E) / compton_edge_energy(prev_energy) if compton else peak_E / prev_energy)
                         try:
                             if (self.analysis_contract and data_type == "src" and configured_analysis.get("peaks")
                                     and not payload_line and peak_window is None
                                     and detection_config.get("expected_center") is None):
                                 raise ValueError(f"No source peak configuration for {peak_E:g} keV; provide an independent window or center")
-                            if (data_type == "src" and len(peak_energies) > 1 and peak_window is None
+                            if (data_type == "src" and not compton and len(peak_energies) > 1 and peak_window is None
                                     and detection_config.get("expected_center") is None):
                                 raise RuntimeError(
                                     "Multiple source lines require a first-line window or an independently calibrated "
                                     "expected center and anchor energy; a strongest peak cannot identify its energy",
                                 )
-                            fit, plot_data = self._fit_energy_spectrum(
-                                energy_key=energy_key,
-                                signal_df=signal["df"],
-                                background_df=bkg_df_ch if bkg_df_ch is not None else signal["df"].iloc[0:0],
-                                channel=ch,
-                                background_channel=ch if self.analysis_contract else bkg_ch,
-                                bin_width=bin_width,
-                                forced_window=peak_window,
-                                forced_peak_energy=peak_E,
-                                peak_config=detection_config,
-                            )
+                            joint_scope = (tuple(peak_window) if peak_window is not None else None,
+                                           bool(cfg.get("automatic_window")), manual_override is not None)
+                            if compton and joint_scope in compton_fits:
+                                fit, plot_data = compton_fits[joint_scope]
+                            else:
+                                fit, plot_data = self._fit_energy_spectrum(
+                                    energy_key=energy_key,
+                                    signal_df=signal["df"],
+                                    background_df=bkg_df_ch if bkg_df_ch is not None else signal["df"].iloc[0:0],
+                                    channel=ch,
+                                    background_channel=ch if self.analysis_contract else bkg_ch,
+                                    bin_width=bin_width,
+                                    forced_window=peak_window,
+                                    forced_peak_energy=peak_E,
+                                    peak_config=detection_config,
+                                )
+                                if compton:
+                                    compton_fits[joint_scope] = (fit, plot_data)
+                            if compton:
+                                fit = self._compton_line_fit(fit, peak_E, energy_key, ch)
                             if np.isfinite(fit["center"]) and fit["center"] > 0:
                                 prev_center = float(fit["center"])
                                 prev_energy = float(peak_E)
@@ -426,7 +468,9 @@ class ECL2Processor:
 
                         rec = {
                             "channel": int(ch),
-                            "E": float(peak_E),
+                            "E": float(fit.get("E", peak_E)),
+                            "feature": fit.get("feature", "photopeak"),
+                            **{key: fit[key] for key in ("model", "source_energy_keV", "gamma_energy_keV", "edge_energy_keV") if key in fit},
                             "center": float(fit["center"]),
                             "center_err": float(fit["center_err"]),
                             "sigma": float(fit["sigma"]),
@@ -472,7 +516,7 @@ class ECL2Processor:
                             "signal_exposure_minutes": signal.get("exposure_minutes"),
                             "background_exposure_minutes": bkg_exposure if data_type == "src" else None,
                             "signal_file": signal["parquet"],
-                            "background_file": bkg_file_global if data_type == "src" and bkg_df_global is not None else ch_map[bkg_ch]["parquet"],
+                            "background_file": background_file if data_type == "src" else ch_map[bkg_ch]["parquet"],
                         }
                         records.append(rec)
                         plot_rows.append({"record": rec, "plot": plot_data})
@@ -558,11 +602,11 @@ class ECL2Processor:
                             f"{energy_key} CH{rec['channel']} {rec['E']:g} keV: {details}; retained for review"
                         )
 
-                points_updated = [f"{self.payload_name}:ec:{energy_key}:{rec['channel']}:{float(rec['E']):g}"
+                points_updated = [f"{self.payload_name}:ec:{energy_key}:{rec['channel']}:{float(rec.get('gamma_energy_keV', rec['E'])):g}"
                                   for rec in records]
                 channels_updated = sorted({rec["channel"] for rec in records})
                 for deferred in range(4):
-                    if not unsupported_spectral_model(self.response_payload, deferred):
+                    if not unsupported_spectral_model(self.response_payload, deferred, self.response_config):
                         continue
                     for peak_energy in sorted(peak_energies):
                         empty = pending_peak_record(self.response_payload, deferred)
@@ -598,11 +642,11 @@ class ECL2Processor:
                     if not isinstance(existing, list):
                         raise ValueError(f"Invalid existing EC L2 records: {json_path.name}")
                     merged = [old for old in existing if peak_set is None or any(
-                        np.isclose(float(old.get("E", -1)), energy, rtol=1e-10, atol=1e-8) for energy in peak_energies)]
+                        np.isclose(float(old.get("gamma_energy_keV", old.get("E", -1))), energy, rtol=1e-10, atol=1e-8) for energy in peak_energies)]
                     for rec in records:
                         matches = [index for index, old in enumerate(merged)
                                    if old.get("channel") == rec["channel"]
-                                   and np.isclose(float(old.get("E", -1)), float(rec["E"]), rtol=1e-10, atol=1e-8)]
+                                   and np.isclose(float(old.get("gamma_energy_keV", old.get("E", -1))), float(rec.get("gamma_energy_keV", rec["E"])), rtol=1e-10, atol=1e-8)]
                         if matches:
                             index = matches[0]
                             if not (rec.get("placeholder") and merged[index].get("placeholder")):
@@ -881,7 +925,7 @@ class ECL2Processor:
             item["df"] = physical
             return slot, item
         channel_map = {ch: item for ch, item in channel_map.items()
-                       if not unsupported_spectral_model(self.response_payload, ch)}
+                       if not unsupported_spectral_model(self.response_payload, ch, self.response_config)}
         signal_df = channel_map[target_channel]["df"]
         signal_amp = signal_df["amp_corr"].to_numpy(dtype=float)
         signal_time = signal_df["utc"].to_numpy(dtype=float)
@@ -1085,6 +1129,61 @@ class ECL2Processor:
         ))
         return candidates[0]
 
+    @staticmethod
+    def _compton_line_fit(fit, gamma_energy, energy_key, channel):
+        """Express one endpoint of a shared-gain fit with its correlated error."""
+        from ...common.compton import FWHM_PER_SIGMA, compton_edge_energy
+
+        model = fit["model_parameters"]
+        gammas = model["gamma_energies_keV"]
+        if len(gammas) < 2:
+            return fit
+        covariance = np.asarray(fit["parameter_covariance"], dtype=float)
+        energies = np.array([compton_edge_energy(energy) for energy in gammas])
+        reference = compton_edge_energy(model["source_energy_keV"])
+        ratios = energies / reference
+        index = next(index for index, energy in enumerate(gammas)
+                     if np.isclose(energy, gamma_energy, rtol=1e-10, atol=1e-8))
+        ratio = float(ratios[index])
+        center = model["edge_ADC"] * ratio
+        sigma = model["sigma_ADC"] * np.sqrt(ratio)
+        center_error = float(np.sqrt(max(covariance[0, 0], 0))) * ratio
+        sigma_error = float(np.sqrt(max(covariance[1, 1], 0))) * np.sqrt(ratio)
+        center_sigma_covariance = float(covariance[0, 1]) * ratio**1.5
+        resolution_error = 100 * FWHM_PER_SIGMA * np.sqrt(max(
+            (sigma_error / center)**2 + (sigma * center_error / center**2)**2
+            - 2 * sigma * center_sigma_covariance / center**3, 0))
+        signature = hashlib.sha256(json.dumps([model, fit["parameter_covariance"]], sort_keys=True).encode()).hexdigest()[:16]
+        order = np.argsort(energies)
+        endpoint_covariance = covariance[0, 0] * np.outer(ratios, ratios)
+        return {**fit, "E": float(energies[index]), "gamma_energy_keV": float(gamma_energy),
+                "source_energy_keV": float(gamma_energy), "edge_energy_keV": float(energies[index]),
+                "center": float(center), "center_err": center_error,
+                "sigma": float(sigma), "sigma_err": float(sigma_error),
+                "amplitude": model["amplitudes"][index],
+                "amplitude_err": float(np.sqrt(max(covariance[2 + index, 2 + index], 0))),
+                "FWHM": float(FWHM_PER_SIGMA * sigma), "FWHM_err": float(FWHM_PER_SIGMA * sigma_error),
+                "resolution": float(100 * FWHM_PER_SIGMA * sigma / center),
+                "resolution_err": float(resolution_error), "center_sigma_covariance": center_sigma_covariance,
+                "fit_group": f"{energy_key}:CH{channel}:compton:{signature}",
+                "joint_fit": {"model": "klein_nishina_gaussian", "shared_gain": True,
+                              "independent_endpoints": False,
+                              "gamma_energies_keV": [gammas[int(i)] for i in order],
+                              "edge_energies_keV": energies[order].tolist(),
+                              "center_energy_order_keV": energies[order].tolist(),
+                              "center_covariance_ADC2": endpoint_covariance[np.ix_(order, order)].tolist(),
+                              "parameter_names": fit["parameter_names"],
+                              "parameter_covariance": fit["parameter_covariance"]}}
+
+    @staticmethod
+    def _exposure_seconds(metadata, channel):
+        observation = metadata.get("acquisition", {}).get("observation", {})
+        by_channel = observation.get("exposure_minutes_by_channel", {})
+        minutes = by_channel.get(str(channel), by_channel.get(channel, observation.get("exposure_minutes", metadata.get("exposure_minutes"))))
+        if minutes is None or not np.isfinite(float(minutes)) or float(minutes) <= 0:
+            raise ValueError(f"CH{channel} requires its own positive acquisition exposure")
+        return float(minutes) * 60
+
     def _prepare_spectrum(
         self, signal_df, background_df, bin_width: float,
     ) -> dict[str, Any]:
@@ -1127,6 +1226,14 @@ class ECL2Processor:
                      "ordinate": "counts/(s*ADC)", "normalization": "per_channel_event_span",
                      "bin_left": edges[:-1], "bin_right": edges[1:],
                      "primary_rate": spec * np.diff(edges), "background_rate": bkg_spec * np.diff(edges)}
+        elif self.response_config.get("enabled") and "exposure_seconds" in signal_df.attrs and "exposure_seconds" in background_df.attrs:
+            tp, tb = signal_df.attrs["exposure_seconds"], background_df.attrs["exposure_seconds"]
+            spec, spec_err, mids = self._build_rate_spectrum(signal_amp, signal_time, edges, exposure_s=tp, density=True)
+            bkg_spec, bkg_err, _ = self._build_rate_spectrum(bkg_amp, bkg_time, edges, exposure_s=tb, density=True)
+            extra = {"primary_exposure_s": tp, "background_exposure_s": tb,
+                     "ordinate": "counts/(s*ADC)", "normalization": "configured_role_exposure",
+                     "bin_left": edges[:-1], "bin_right": edges[1:],
+                     "primary_rate": spec * np.diff(edges), "background_rate": bkg_spec * np.diff(edges)}
         else:
             spec, spec_err, mids = self._build_rate_spectrum(signal_amp, signal_time, edges)
             bkg_spec, bkg_err, _ = self._build_rate_spectrum(bkg_amp, bkg_time, edges)
@@ -1147,7 +1254,7 @@ class ECL2Processor:
         forced_peak_energy: float | None = None,
         peak_config: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
-        if reason := unsupported_spectral_model(self.response_payload, channel):
+        if reason := unsupported_spectral_model(self.response_payload, channel, self.response_config):
             raise ValueError(reason)
         if self.analysis_contract:
             signal_df = signal_df[signal_df["channel"] == channel].copy()
@@ -1158,6 +1265,41 @@ class ECL2Processor:
         mids, spec, bkg_spec, net, net_err = (
             prepared[key] for key in ("mids", "spec", "bkg_spec", "net", "net_err")
         )
+
+        if (energy_key.startswith("src_") and compton_enabled(self.response_payload, channel, self.response_config)
+                and forced_peak_energy is not None
+                and float(forced_peak_energy) >= float(self.response_config.get("compton_min_gamma_keV", 200))):
+            from ...common.compton import FWHM_PER_SIGMA, fit_compton_edge
+            settings = peak_config or {}
+            fitted = fit_compton_edge(
+                mids, net, np.maximum(net_err, np.finfo(float).eps),
+                gamma_energy_keV=forced_peak_energy, window=forced_window,
+                expected_center=settings.get("expected_center"),
+                companion_energies_keV=settings.get("companion_energies_keV"),
+            )
+            center, sigma = fitted["center"], fitted["sigma"]
+            resolution = FWHM_PER_SIGMA * sigma / center * 100
+            resolution_err = 100 * FWHM_PER_SIGMA * np.sqrt(max(
+                (fitted["sigma_err"] / center)**2 + (sigma * fitted["center_err"] / center**2)**2
+                - 2 * sigma * fitted["center_sigma_covariance"] / center**3, 0))
+            fit = {key: value for key, value in fitted.items()
+                   if key not in ("x_fit", "best_fit", "continuum_fit", "background_fit", "residual")}
+            fit.update(E=fitted["edge_energy_keV"], gamma_energy_keV=float(forced_peak_energy), feature="compton_edge",
+                       resolution=float(resolution), resolution_err=float(resolution_err),
+                       FWHM=fitted["fwhm"], FWHM_err=float(FWHM_PER_SIGMA * fitted["sigma_err"]),
+                       primary_exposure_s=prepared.get("primary_exposure_s"),
+                       background_exposure_s=prepared.get("background_exposure_s"),
+                       normalization=prepared.get("normalization", "utc_duration"),
+                       ordinate=prepared.get("ordinate", "counts/s"), native_time=prepared.get("native_time"),
+                       n_events=int(len(signal_df)), n_bkg_events=int(len(background_df)),
+                       background_channel=background_channel, background_rate_mean=float(np.mean(bkg_spec)),
+                       channel=channel, signal_input_quality=prepared["signal_input_quality"],
+                       background_input_quality=prepared["background_input_quality"])
+            plot_data = {"mids": mids, "spec": spec, "bkg_spec": bkg_spec, "net": net, "net_err": net_err,
+                         **{key: prepared.get(key) for key in ("bin_left", "bin_right", "primary_rate", "background_rate")},
+                         "x_fit": fitted["x_fit"], "best_fit": fitted["best_fit"],
+                         "background_fit": fitted["background_fit"]}
+            return fit, plot_data
 
         candidate, detection = detect_photopeak_for_fit(mids, net, net_err, window=forced_window, config=peak_config)
         peak_x = candidate.center

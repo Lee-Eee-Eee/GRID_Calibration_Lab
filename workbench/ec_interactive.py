@@ -14,7 +14,7 @@ import numpy as np
 from lmfit.models import ExponentialModel, GaussianModel, LinearModel, QuadraticModel
 
 from ..common.spectral_models import unsupported_spectral_model
-from ..common.utils import read_json, validated_events
+from ..common.utils import read_json, read_parquet_metadata, validated_events
 from ..ec.processors.L2_processor import BIN_WIDTH, ECL2Processor
 from ..ec.processors.L3_processor import ECL3Processor, res_fit
 from .read_cache import EC_READ_CACHE, file_fingerprint
@@ -129,13 +129,18 @@ class ECInspector:
             background_frame = (signal.iloc[0:0] if background_path is None else frame
                                 if background_key == signal_key else self._input(background_path, background_key)[0])
             background = background_frame.loc[background_frame["channel"] == background_channel].copy()
+            if processor.response_config.get("enabled") and path.name.startswith("src_") and background_path:
+                for selected, source_path, selected_channel in ((signal, path, channel),
+                                                                  (background, background_path, background_channel)):
+                    meta = read_parquet_metadata(source_path, "tb_correction")
+                    selected.attrs["exposure_seconds"] = processor._exposure_seconds(meta, selected_channel)
             prepared = processor._prepare_spectrum(signal, background, bin_width)
             if (file_fingerprint(path) != signal_key
                     or background_path and file_fingerprint(background_path) != background_key):
                 raise ValueError("EC 谱文件已更新，请重新读取")
             return prepared, len(signal), signal_quality
 
-        key = ("ec-prepared", processor.analysis_contract, signal_key, background_key,
+        key = ("ec-prepared", processor.analysis_contract, bool(processor.response_config.get("enabled")), signal_key, background_key,
                channel, background_channel, float(bin_width))
         return (*EC_READ_CACHE.get(key, load), signal_key, background_key)
 
@@ -178,7 +183,7 @@ class ECInspector:
                 rows.append(
                     {
                         **record,
-                        "id": point_id(payload, stem, ch, energy),
+                        "id": point_id(payload, stem, ch, float(record.get("gamma_energy_keV", energy))),
                         "stem": stem,
                         "energy_key": stem,
                         "payload": payload,
@@ -186,7 +191,7 @@ class ECInspector:
                         "source_path": str(parquet) if parquet else None,
                         "l1_stem": parquet.name.removesuffix("_corr.l1.parquet") if parquet else None,
                         "quality_pass": ECL3Processor.usable_record(record) and not unsupported_spectral_model(
-                            self.adapter.detector_payload(payload) if hasattr(self.adapter, "detector_payload") else payload, ch),
+                            self.adapter.detector_payload(payload) if hasattr(self.adapter, "detector_payload") else payload, ch, self.adapter.response_config()),
                         "quality_suspect": bool(reasons),
                         "quality_reasons": reasons,
                         "source_origin": origin,
@@ -205,7 +210,7 @@ class ECInspector:
         for row in rows:
             pending = row.get("fit_status") == "not_fitted" or row.get("center") is None
             row.setdefault("quality_pass", ECL3Processor.usable_record(row) and not unsupported_spectral_model(
-                self.adapter.detector_payload(payload) if hasattr(self.adapter, "detector_payload") else payload, channel))
+                self.adapter.detector_payload(payload) if hasattr(self.adapter, "detector_payload") else payload, channel, self.adapter.response_config()))
             row.setdefault("quality_reasons", [] if pending else self.quality_reasons(row))
             row.setdefault("quality_suspect", not pending and bool(row["quality_reasons"]))
         paths = self._files(payload, product_root, "EC_L3", "json", "*_EC.l3.json")
@@ -216,6 +221,7 @@ class ECInspector:
         params = summary.get("calibration_params", {}).get(str(channel))
         split = float(summary.get("energy_split", 49.0))
         native_model = summary.get("analysis_contract") == "cali_proc@0.5"
+        plastic_model = (params or {}).get("calibration_model") == "compton_edges_linear"
         split_high = float(summary.get("energy_split_high") or split)
         manifests = self._files(payload, product_root, "EC_L3", "json", "L3_manifest.json")
         manifest = read_json(manifests[-1]) if manifests else {}
@@ -226,8 +232,11 @@ class ECInspector:
             kept = [row for row in kept if
                     (row["E"] < split and (params or {}).get("EC_low")) or
                     (row["E"] >= split_high and (params or {}).get("EC_high"))]
+        elif plastic_model:
+            modeled = {point["point_id"] for point in params["calibration_points"]}
+            kept = [row for row in kept if row["id"] in modeled]
         kept_ids = {row["id"] for row in kept}
-        coefficients = (params or {}).get("EC_low")
+        coefficients = (params or {}).get("EC_high" if plastic_model else "EC_low")
         for row in rows:
             row["excluded"] = row["id"] in excluded
             row["used"] = row["id"] in kept_ids
@@ -238,14 +247,16 @@ class ECInspector:
             row["predicted_energy"] = (
                 float(np.polyval((params or {}).get("EC_low" if row["E"] < split else "EC_high"), row["center"]))
                 if native_model and row["quality_pass"] and (row["E"] < split or row["E"] >= split_high) and (params or {}).get("EC_low" if row["E"] < split else "EC_high") else
-                float(np.polyval(coefficients, row["center"])) if not native_model and coefficients and row["quality_pass"] else None
+                float(np.polyval(coefficients, row["center"]))
+                if not native_model and coefficients and row["quality_pass"]
+                and (not plastic_model or row.get("fit_mode") == "compton_kn") else None
             )
             row["residual_keV"] = (
                 row["E"] - row["predicted_energy"] if row["predicted_energy"] is not None else None
             )
         curve = {"x": [], "y": []}
         resolution_curve = {"x": [], "y": []}
-        numeric = [row for row in rows if row["quality_pass"]]
+        numeric = kept if plastic_model else [row for row in rows if row["quality_pass"]]
         if numeric and (coefficients or native_model and (params or {}).get("EC_high")):
             if native_model:
                 # The low-energy polynomial can turn back below the split when
@@ -273,7 +284,7 @@ class ECInspector:
             else:
                 adc = np.linspace(min(row["center"] for row in numeric), max(row["center"] for row in numeric), 250)
                 curve = {"x": adc, "y": np.polyval(coefficients, adc)}
-        if numeric and params:
+        if numeric and params and not plastic_model:
             energies = np.geomspace(
                 max(min(row["E"] for row in numeric), 0.01), max(row["E"] for row in numeric), 250
             )
@@ -300,7 +311,8 @@ class ECInspector:
                     "n_excluded": sum(row["excluded"] for row in rows),
                     "rmse_keV": np.sqrt(np.mean(np.square(residuals))) if residuals else None,
                 },
-                "model_direction": "E(ADC); separate low/high ODR fits" if native_model else
+                "model_direction": "Electron deposited energy from uncorrected ADC; high-energy linear fit"
+                                   if plastic_model else "E(ADC); separate low/high ODR fits" if native_model else
                                    "E(ADC); existing processor uses shared low/high coefficients",
             }
         )
@@ -357,7 +369,7 @@ class ECInspector:
             raise FileNotFoundError(f"No EC background spectrum for {stem} ch{background_ch}")
         contract = (getattr(self.adapter, "acquisition", None) or {})
         processor = ECL2Processor(payload, product_root, analysis_contract=contract.get("analysis_contract"),
-                                 analysis_config=contract.get("analysis_config"))
+                                 analysis_config=contract.get("analysis_config"), response_config=self.adapter.response_config())
         bin_width = float(point.get("bin_width", BIN_WIDTH))
         prepared, n_events, signal_quality, signal_key, background_key = self._prepared(
             processor, path, ch, background_path, background_ch, bin_width)
@@ -394,7 +406,7 @@ class ECInspector:
                   float(point["hi"]) if point.get("hi") is not None else float(x[-1] + bin_width / 2))
         fit_x = x[(x >= lo) & (x <= hi)]
         pending = (point.get("placeholder") or unsupported_spectral_model(
-            self.adapter.detector_payload(payload) if hasattr(self.adapter, "detector_payload") else payload, ch)
+            self.adapter.detector_payload(payload) if hasattr(self.adapter, "detector_payload") else payload, ch, self.adapter.response_config())
             or point.get("fit_status") == "not_fitted"
             or any(point.get(key) is None or not np.isfinite(point[key]) for key in ("center", "sigma", "amplitude"))
             or point.get("sigma", 0) <= 0)
@@ -404,7 +416,10 @@ class ECInspector:
         model_params = point.get("model_parameters", {})
         mode = point.get("fit_mode", "gaus")
         exact_curve = mode == "gaus" or bool(model_params)
-        if model_params and mode == "lin + gaus":
+        if model_params and mode == "compton_kn":
+            from ..common.compton import evaluate_compton
+            _, gaussian, fitted_background = evaluate_compton(fit_x, model_params, components=True)
+        elif model_params and mode == "lin + gaus":
             fitted_background = LinearModel().eval(
                 x=fit_x, slope=model_params["b_slope"], intercept=model_params["b_intercept"]
             )
@@ -470,7 +485,8 @@ class ECInspector:
                 "bin_width": bin_width,
                 "window_bounds": {"min": 0., "max": max(float(x[-1] + bin_width / 2), hi),
                                   "minimum_width": 8 * bin_width},
-                "y_label": "Counts / (s · ADC)" if processor.analysis_contract else f"Count rate / {bin_width:g} ADC bin (s⁻¹)",
-                "normalization": "Per-channel native timestamp1 span at 100 MHz; independent roles" if processor.analysis_contract else "Processor UTC-axis acquisition duration; signal and background normalized independently",
+                "y_label": "Counts / (s · ADC)" if prepared.get("ordinate") == "counts/(s*ADC)"
+                           else f"Count rate / {bin_width:g} ADC bin (s⁻¹)",
+                "normalization": prepared.get("normalization", "utc_duration"),
             }
         )

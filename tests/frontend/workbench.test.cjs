@@ -1165,6 +1165,65 @@ test('plastic spectrum shows counts and draggable bounds without its old Gaussia
   assert.equal(ui.element('spectrum-params').children.length, 0);
 });
 
+test('an enabled plastic model allows CH3 local fitting and keeps the gamma-line point identity', async () => {
+  for (const payload of ['10B', '11B']) {
+    const ui = controller();
+    ui.run(`
+      state.run.payload='${payload}'; state.run.spectral_models={plastic_compton:true};
+      state.layer='EC_L2'; state.channel=3;
+      state.point={id:'${payload}:ec:src_Cs137:3:661.657',stem:'src_Cs137',E:477.334,gamma_energy_keV:661.657,fit_mode:'compton_kn'};
+      state.spectrum={x:[0,100,200],y:[3,10,2],bin_width:2};
+      $('window-lo').value='20'; $('window-hi').value='180';
+      let submitted,patch; saveRevision=async extra=>{patch=extra;};
+      executeJob=async(layer,spec)=>{submitted={layer,...spec}; return {status:'succeeded'};}; notify=()=>{};
+      setBusy=productionSetBusy; setBusy(false);
+    `);
+    assert.equal(ui.element('fit-spectrum').disabled, false);
+    assert.equal(ui.run('supportedFitChannels().join()'), '0,1,2,3');
+    assert.equal(ui.element('spectral-model-note').hidden, true);
+    await ui.run('fitSpectrum()');
+    assert.equal(ui.run('submitted.channel'), 3);
+    assert.equal(ui.run('submitted.point_id'), `${payload}:ec:src_Cs137:3:661.657`);
+    assert.equal(ui.run('submitted.automatic_window'), false);
+    assert.equal(ui.run(`patch.ec_windows['${payload}:ec:src_Cs137:3:661.657'].lo`), 20);
+    ui.run(`state.run.spectral_models.plastic_tb_correction='uncorrected';updateSpectralModelControls();`);
+    assert.equal(ui.element('spectral-model-note').textContent, 'CH3 · 未作温偏校正');
+    assert.equal(ui.element('fit-spectrum').disabled, false);
+    ui.run(`state.layer='TB_L1'; setBusy(false);`);
+    assert.equal(ui.element('fit-spectrum').disabled, true);
+    assert.equal(ui.run('supportedFitChannels().join()'), '0,1,2');
+  }
+});
+
+test('Compton curves retain residuals and identify the deposited energy separately from the gamma line', async () => {
+  const ui = controller();
+  ui.run(`
+    state.run.payload='10B'; state.run.spectral_models={plastic_compton:true}; state.layer='EC_L2'; state.channel=3;
+    state.point={id:'10B:ec:src_Cs137:3:661.657',stem:'src_Cs137',E:477.334,gamma_energy_keV:661.657,edge_energy_keV:477.334,fit_mode:'compton_kn'};
+    state.spectrum={x:[20,50,80],y:[2,20,4],yerr:[1,2,1],bin_width:2,fit:state.point,curve:{x:[20,50,80],y:[3,19,5],background:[1,1,1]}};
+    $('window-lo').value='20'; $('window-hi').value='80'; let drawn=[];
+    globalThis.Plotly=window.Plotly={react:async(chart,traces,layout)=>{chart.data=traces;drawn.push({id:chart.id,traces,layout});},relayout:async()=>{}};
+  `);
+  await ui.run('renderSpectrum()');
+  assert.equal(ui.run(`drawn[0].traces[1].name`), '康普顿谱拟合');
+  assert.equal(ui.element('fitted-spectrum-label').textContent, '康普顿谱拟合');
+  assert.match(ui.element('surface-caption').textContent, /γ 661\.657 keV · 康普顿边 477\.334 keV/);
+  assert.equal(ui.run(`drawn.find(item=>item.id==='residual-chart').traces[0].y.length`), 3);
+});
+
+test('editing a Compton window updates the original gamma line in the source draft', () => {
+  const ui = controller();
+  ui.run(`
+    state.layer='EC_L2';state.channel=3;state.dirty=true;
+    state.point={id:'10B:ec:src_Cs137:3:661.657',stem:'src_Cs137',energy_key:'src_Cs137',E:477.334,gamma_energy_keV:661.657,fit_mode:'compton_kn'};
+    state.ecPeakDraft={energy_key:'src_Cs137',lines:[{energy_keV:661.657,windows:{}}]};
+    $('window-lo').value='80';$('window-hi').value='150';captureEcPeakWindow();
+  `);
+  assert.equal(ui.run(`state.ecPeakDraft.lines[0].windows['3'].lo`), 80);
+  assert.equal(ui.run(`state.ecPeakDraft.lines[0].windows['3'].hi`), 150);
+  assert.equal(ui.run('state.ecPeakDraft.lines[0].energy_keV'), 661.657);
+});
+
 test('renaming an output payload retains the detector response from its preset or dataset', async () => {
   for (const identity of [
     {dataset:{profile:'10B',source_payload:'10B'}},

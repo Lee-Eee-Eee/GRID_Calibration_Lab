@@ -128,7 +128,7 @@ def catalog(adapter, payload, product_root, *, profile=None, config=None):
                           for alias in [source["name"], *(source.get("aliases") or [])]}
     spectra = {}
     identity = adapter.detector_payload(payload) if hasattr(adapter, "detector_payload") else payload
-    channels = list(photopeak_channels(identity))
+    channels = list(photopeak_channels(identity, (profile or {}).get("fitting", {}).get("plastic_compton")))
     for path in _files(adapter, payload, product_root, "EC_L1", "parquet", "src_*_corr.l1.parquet"):
         match = SOURCE_FILE.fullmatch(path.name)
         try:
@@ -149,7 +149,11 @@ def catalog(adapter, payload, product_root, *, profile=None, config=None):
         entry = spectra.setdefault(key, {"energy_key": key, "source_name": (definition or {}).get("name", name),
                                         "signal_file": path.name, "source_path": str(path), "source_files": [],
                                         "available_channels": channels, "origin": origin, "lines": [], "_records": []})
+        observation = (metadata.get("acquisition") or {}).get("observation") or {}
+        physical_channels = observation.get("channels")
         entry["source_files"].append({"name": path.name, "path": str(path),
+                                      **({"channels": physical_channels} if physical_channels is not None else {}),
+                                      **({"background_stem": metadata["background_stem"]} if metadata.get("background_stem") else {}),
                                       "exposure_minutes": metadata.get("exposure_minutes", float(match["minutes"]) if match else None)})
         for energy in energies:
             if not any(_same_energy(row["energy_keV"], energy) for row in entry["lines"]):
@@ -173,7 +177,7 @@ def catalog(adapter, payload, product_root, *, profile=None, config=None):
             entry["source_name"] = source_name
         entry["_records"] = records
         for record in records:
-            energies = _energy_lines([record.get("E")])
+            energies = _energy_lines([record.get("gamma_energy_keV", record.get("E"))])
             if not energies:
                 continue
             energy = energies[0]
@@ -227,6 +231,13 @@ def draft_points(source_catalog, payload, channel, existing_points=()):
     rows = [point for point in existing_points if point.get("energy_key", point.get("stem")) not in by_source]
     for key, source in by_source.items():
         peers = [point for point in existing_points if point.get("energy_key", point.get("stem")) == key]
+        signal = next((item for item in source.get("source_files", [])
+                       if "channels" in item and channel in item["channels"]), None)
+        if signal is None and any("channels" in item for item in source.get("source_files", [])):
+            rows.extend(peers)
+            continue
+        signal_name = signal["name"] if signal else source["signal_file"]
+        signal_path = signal["path"] if signal else source["source_path"]
         width = next((point["bin_width"] for point in peers if point.get("bin_width")), 4.)
         for line in source["lines"]:
             energy = line["energy_keV"]
@@ -237,8 +248,10 @@ def draft_points(source_catalog, payload, channel, existing_points=()):
                 rows.append({**point, "configured": True, "draft_window": window, "draft_center": center})
                 continue
             rows.append({"id": identity, "stem": key, "energy_key": key, "channel": channel, "E": energy,
-                         "source": "src", "source_name": source["source_name"], "signal_file": source["signal_file"],
-                         "source_path": source["source_path"], "l1_stem": (source["signal_file"] or "").removesuffix("_corr.l1.parquet"),
+                         "source": "src", "source_name": source["source_name"], "signal_file": signal_name,
+                         "source_path": signal_path, "l1_stem": (signal_name or "").removesuffix("_corr.l1.parquet"),
+                         **({"background_file": f"{signal['background_stem']}_corr.l1.parquet"}
+                            if signal and signal.get("background_stem") else {}),
                          "bin_width": width, "lo": window["lo"] if window else None, "hi": window["hi"] if window else None,
                          "center": None, "sigma": None, "center_err": None, "fit_status": "not_fitted",
                          "fit_performed": False, "quality_pass": False, "quality_suspect": False, "quality_reasons": [],

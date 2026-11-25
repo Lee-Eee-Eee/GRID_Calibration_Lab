@@ -126,9 +126,11 @@ class ECL0Processor:
         preview = discover(config.raw_root, self.input_profile)
         if preview.get("errors") or preview.get("ambiguous"):
             raise ValueError(f"数据读取规则存在错误或歧义: {preview.get('errors', [])} {preview.get('ambiguous', [])}")
+        response = self.input_profile.get("fitting", {}).get("plastic_compton", {})
+        source_backgrounds = response.get("source_backgrounds", {}) if response.get("enabled") else {}
         rows = [dict(row) for row in preview["rows"] if row["kind"] in {"xray", "source", "background"}]
         for row in rows:
-            if self.input_profile.get("analysis_contract") and row.get("stem"):
+            if (self.input_profile.get("analysis_contract") or source_backgrounds) and row.get("stem"):
                 row["output_stem"] = row["stem"]
             elif row["kind"] == "xray":
                 row["output_stem"] = f"{float(row['energy_keV']):g}keV_ch{int(row['channel'])}"
@@ -142,15 +144,19 @@ class ECL0Processor:
             missing = selected - available
             if missing:
                 raise ValueError(f"读取规则中缺少匹配的 EC 工况: {', '.join(sorted(missing))}")
-            needs_background = any(row["kind"] == "source" and row["output_stem"] in selected for row in rows)
-            rows = [row for row in rows if row["output_stem"] in selected or (needs_background and row["kind"] == "background")]
+            sources = {row["output_stem"] for row in rows if row["kind"] == "source" and row["output_stem"] in selected}
+            if source_backgrounds:
+                selected.update(source_backgrounds[stem] for stem in sources)
+            elif sources:
+                selected.update(row["output_stem"] for row in rows if row["kind"] == "background")
+            rows = [row for row in rows if row["output_stem"] in selected]
         if not rows:
             raise ValueError(f"读取规则未匹配 EC 原始文件: {config.raw_root}")
         stems = [row["output_stem"] for row in rows]
         if len(set(stems)) != len(stems):
             raise ValueError("多个 EC 原始文件映射到同一输出名，请修改配对规则或清单以避免覆盖")
         bkg_names = [f"{row['output_stem']}.l0.parquet" for row in rows if row["kind"] == "background"]
-        if len(bkg_names) > 1:
+        if len(bkg_names) > 1 and not source_backgrounds:
             raise ValueError("本次 EC 输入包含多个本底；请在读取清单中明确保留所用本底")
         result: dict[str, Any] = {
             "payload": self.payload_name, "layer": "EC_L0", "timestamp": get_timestamp(),
@@ -185,7 +191,10 @@ class ECL0Processor:
                 else:
                     output["exposure_minutes"] = row["exposure_minutes"]
                     if row["kind"] == "source":
-                        output.update({"source_name": row["source"], "peak_energies_keV": row["peak_energies_keV"], "bkg_parquet": bkg_names[0] if bkg_names else None})
+                        background = (f"{source_backgrounds[stem]}.l0.parquet" if source_backgrounds else
+                                      bkg_names[0] if bkg_names else None)
+                        output.update(source_name=row["source"], peak_energies_keV=row["peak_energies_keV"],
+                                      bkg_parquet=background)
                         result["n_source_files"] += 1
                 result["outputs"].append(output)
                 print(f"EC L0: {row['kind']} {stem} ({len(frame)} pulses)")

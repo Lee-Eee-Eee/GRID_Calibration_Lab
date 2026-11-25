@@ -143,6 +143,22 @@ def test_hk_tail_sample_count_controls_actual_tb_condition_mean(tmp_path):
     assert "temp" not in latest and "temp" not in baseline
 
 
+def test_dedicated_channel_acquisition_retains_inactive_events_without_requiring_their_bias(tmp_path):
+    _, event, hk, profile = packet_inputs(tmp_path)
+    hk.write_bytes(bytes([0xC3, 0xD4]) + b"".join(
+        value.to_bytes(2, "big") for value in (30000, 30100, 30200, 30300, 0, 28600, 0, 0)
+    ))
+    profile["parser"]["transform"]["hk_selection"] = "stable_plateau"
+    with pytest.raises(ValueError, match="通道 0.*稳态偏压"):
+        decode(tmp_path, event, hk, profile)
+    frame, metadata = decode(tmp_path, event, hk, profile, observation={"channels": [1]})
+    assert frame["channel"].tolist() == [0, 1]
+    assert frame["bias"].tolist() == [0., pytest.approx(28.6)]
+    assert frame["amp"].tolist() == [980., 1080.]
+    assert metadata["n_events_raw"] == 2
+    assert metadata["acquisition"]["observation"]["channels"] == [1]
+
+
 @pytest.mark.parametrize("mode", ["filename", "manifest", "fixed"])
 def test_observation_conditions_use_physical_units_once(tmp_path, mode):
     _, event, hk, profile = packet_inputs(tmp_path)

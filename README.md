@@ -26,6 +26,8 @@
 
 14B / 15B 已接入 `cali_proc 0.5` 的文件表和四份分析配置。服务器计算与本地界面转发见 [GRID 部署](docs/server_workbench.md)，真实数据验证见 [适配验收](docs/contract_migration_validation.md)。
 
+10B / 11B 的载荷预设支持按采集编号配对的源与本底，以及 CH3 高能康普顿边拟合。[塑闪高能 EC](docs/plastic_ec.md) 包含独立试算命令、协议和刻度口径。
+
 15B Co60 的 1173.228 / 1332.492 keV 双峰已在开发工作区保存为配置 v2，原版保留比较；[双峰复核](docs/co60_doublet_validation.md)记录谱拟合和 EC 残差。新成员按 [EC 教程](https://git.tsinghua.edu.cn/litao24/GRID_Calibration_Lab/-/wikis/EC-Calibration#15b-co60-联合双峰)建立自己的双峰预设版本。服务器数据目录可直接关联个人任务、配置版本和产品索引。
 
 ![TB 三维曲面与原谱联动](docs/images/tb-surface.jpg)
