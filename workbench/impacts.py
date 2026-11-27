@@ -366,10 +366,15 @@ def configuration_impact(old_profile, new_profile, state=None, *, old_inventory=
         add("TB_L2", "CH3 曲面拟合目标", channels=[3])
     old_plastic, new_plastic = old_fitting.get("plastic_compton", {}), new_fitting.get("plastic_compton", {})
     correction_fields = ("enabled", "plastic_tb_correction", "source_backgrounds")
+    crystal_fit = "crystal_ec_fit"
     if any(old_plastic.get(key) != new_plastic.get(key) for key in correction_fields):
         add("EC_L1", "塑闪通道或源本底绑定")
-    elif _clean(old_plastic) != _clean(new_plastic):
+    elif _clean({k: v for k, v in old_plastic.items() if k != crystal_fit}) != _clean(
+        {k: v for k, v in new_plastic.items() if k != crystal_fit}
+    ):
         add("EC_L2", "塑闪谱模型设置", channels=[3])
+    if old_plastic.get(crystal_fit) != new_plastic.get(crystal_fit):
+        add("EC_L3", "晶体能量刻度模型", channels=[0, 1, 2])
 
     configs_old, configs_new = old.get("analysis_config", {}), new.get("analysis_config", {})
     for config_name, start, label in (("tb_l2", "TB_L2", "TB 曲面设置"), ("ec_l2", "EC_L3", "EC 刻度与分辨率设置")):

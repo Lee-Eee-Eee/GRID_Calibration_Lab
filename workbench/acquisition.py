@@ -300,6 +300,8 @@ def validate_profile(profile: dict) -> dict:
                 plastic["compton_min_gamma_keV"] = _number(plastic["compton_min_gamma_keV"], "康普顿模型最低 γ 能量", positive=True)
             if plastic.get("plastic_tb_correction") not in (None, "uncorrected", "gain_surface"):
                 raise ValueError("plastic_tb_correction 须为 uncorrected 或 gain_surface")
+            if plastic.get("crystal_ec_fit") not in (None, "piecewise_odr"):
+                raise ValueError("晶体能量刻度须使用 piecewise_odr")
             anchors = plastic.get("xray_anchor_raw_adc", {})
             if not isinstance(anchors, dict):
                 raise ValueError("xray_anchor_raw_adc 须为能量到原始 ADC 的映射")

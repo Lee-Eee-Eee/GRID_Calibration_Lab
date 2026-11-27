@@ -148,6 +148,7 @@ class ECInspector:
         if channel is not None:
             self._channel(channel)
         rows = []
+        response = self.adapter.response_config()
         parquet_files = {path.name: path for path in self._files(payload, product_root, "EC_L1", "parquet", "*_corr.l1.parquet")}
         priority = {directory / "parquet": rank for rank, directory in enumerate(self._layers(payload, product_root, "EC_L1"))}
         resolved_root = Path(product_root).resolve()
@@ -161,6 +162,12 @@ class ECInspector:
                 ch = record.get("channel")
                 if ch not in range(4) or channel is not None and ch != channel:
                     continue
+                if (ch == 3 and response.get("plastic_tb_correction") == "gain_surface"
+                        and record.get("fit_mode") != "compton_kn" and not record.get("deposition_anchor")):
+                    record = {**record, **dict.fromkeys(("center", "center_err", "sigma", "sigma_err",
+                              "lo", "hi", "amplitude", "amplitude_err", "resolution", "resolution_err")),
+                              "fit_status": "not_fitted", "fit_performed": False, "status": "unconfirmed",
+                              "reason": "no_confirmed_full_energy_peak"}
                 try:
                     energy = float(record.get("E", 0))
                 except (TypeError, ValueError):
@@ -220,10 +227,11 @@ class ECInspector:
         summary = read_json(path) if path else {}
         params = summary.get("calibration_params", {}).get(str(channel))
         split = float(summary.get("energy_split", 49.0))
-        native_model = summary.get("analysis_contract") == "cali_proc@0.5"
+        piecewise = (params or {}).get("calibration_model") == "piecewise_odr"
+        native_model = summary.get("analysis_contract") == "cali_proc@0.5" or piecewise
         plastic_model = (params or {}).get("calibration_model") == "compton_edges_linear"
         deposited_model = (params or {}).get("calibration_model") == "deposited_energy"
-        split_high = float(summary.get("energy_split_high") or split)
+        split_high = float(summary.get("energy_split_high") or (55. if piecewise else split))
         manifests = self._files(payload, product_root, "EC_L3", "json", "L3_manifest.json")
         manifest = read_json(manifests[-1]) if manifests else {}
         excluded = set(manifest.get("excluded_points", []))
@@ -287,7 +295,19 @@ class ECInspector:
             else:
                 adc = np.linspace(min(row["center"] for row in numeric), max(row["center"] for row in numeric), 250)
                 curve = {"x": adc, "y": np.polyval(coefficients, adc)}
-        if numeric and params and not plastic_model:
+        if numeric and deposited_model:
+            for band, is_low in (("low", True), ("high", False)):
+                support = [row["E"] for row in kept if (row["E"] <= split) == is_low]
+                coeff = params.get(f"resolution_{band}")
+                if len(set(support)) < 2 or not coeff:
+                    continue
+                energy = np.geomspace(min(support), max(support), 125)
+                if resolution_curve["x"]:
+                    resolution_curve["x"].append(None)
+                    resolution_curve["y"].append(None)
+                resolution_curve["x"].extend(energy.tolist())
+                resolution_curve["y"].extend(res_fit(energy, *coeff).tolist())
+        elif numeric and params and not plastic_model:
             energies = np.geomspace(
                 max(min(row["E"] for row in numeric), 0.01), max(row["E"] for row in numeric), 250
             )

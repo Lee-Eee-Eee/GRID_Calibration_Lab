@@ -13,6 +13,7 @@ const layers = [
 ];
 const state = { bootstrap: null, run: null, layer: "TB_L0", channel: 0, surface: null, spectrum: null, point: null, ecOverview: null, tbVersions: [], datasets: [], surfaceMode: "response", busy: false, loading: false, dirty: false, openToken: 0, loadToken: 0, spectrumToken: 0, ecToken: 0, pollToken: 0, tab: "artifacts", analysisView: "residual", expandedJobs: new Set() };
 const inputSelection = { token: 0, previewToken: 0, runId: null, layer: null, slot: null, mode: "input", origin: "shared", data: null, candidate: null, follow: false, impact: null, busy: false };
+const upstreamRunAction = "__upstream__";
 const statusNames = { idle: "未运行", pending: "未运行", not_run: "未运行", queued: "排队中", running: "运行中", succeeded: "计算成功", success: "计算成功", completed: "计算成功", partial: "部分完成", failed: "计算失败", stale: "依赖待更新", historical: "仅历史参考" };
 const plotConfig = { responsive: true, displaylogo: false, showLink: false, modeBarButtonsToRemove: ["select2d", "lasso2d", "autoScale2d", "toggleSpikelines", "sendDataToCloud", "sendChartToCloud"], toImageButtonOptions: { format: "png", scale: 2 } };
 const chartFont = { family: 'Arial, "Microsoft YaHei", sans-serif', size: 12, color: "#59636e" };
@@ -111,10 +112,20 @@ function jobErrorText(error) {
   return [...new Set(messages)].slice(0, 3).join("；") || String(error || "计算失败");
 }
 function nativeContract() { return state.run?.analysis_contract === "cali_proc@0.5"; }
-function layerDisplay(id) { return nativeContract() ? ({EC_L1:"EC corr",EC_L2:"EC L1",EC_L3:"EC L2"}[id] || String(id).replace("_"," ")) : id; }
+function canonicalNavigation() { return nativeContract() || state.run?.navigation_contract === "cali_proc@0.5"; }
+function layerDisplay(id) { return canonicalNavigation() ? ({EC_L1:"EC corr",EC_L2:"EC L1",EC_L3:"EC L2"}[id] || String(id).replace("_"," ")) : id; }
 function activeLayer() {
   const layer = layers.find((item) => item.id === state.layer);
-  if (!nativeContract()) return layer;
+  if (!canonicalNavigation()) return layer;
+  if (!nativeContract()) {
+    const staged = {
+      TB_L1:{process:"CH0–2 峰拟合 · CH3 参考谱形缩放"},
+      EC_L1:{output:"corr 校正谱 · tb_correction"},
+      EC_L2:{input:"EC corr · 校正谱",output:"L1 峰位 JSON · 能线拟合图",process:"按通道响应拟合 · 曝光归一化和本底处理"},
+      EC_L3:{input:"EC L1 · 已知能量与峰位",output:"L2 标定 JSON · 分辨率图",process:"按当前模型拟合能量关系和分辨率"}
+    };
+    return {...layer,...staged[layer.id]};
+  }
   const views = {
     TB_L0:{title:"解包与清洗",heading:"TB 采集数据",input:"原始 SCI / HK",output:"EXP · 清洗后的 L0",process:"EXP 解码 → L0 清洗"},
     EC_L0:{title:"解包与清洗",heading:"EC 采集数据",input:"原始 SCI / HK",output:"EXP · 清洗后的 L0",process:"EXP 解码 → L0 清洗"},
@@ -494,8 +505,8 @@ function renderNavigation() {
     for (const layer of layers.filter((item) => item.id.startsWith(family))) {
       const button = node("button", `stage-nav-button${state.layer === layer.id ? " active" : ""}`);
       button.type = "button"; button.dataset.layer = layer.id; button.setAttribute("aria-current", state.layer === layer.id ? "step" : "false");
-      const label = nativeContract() && ["TB_L0","EC_L0"].includes(layer.id) ? "原始解析" : layer.title;
-      button.append(node("span", "nav-layer", (nativeContract() ? (["TB_L0","EC_L0"].includes(layer.id) ? "EXP/L0" : layerDisplay(layer.id).split(" ").pop()) : layer.id.slice(-2))), node("span", "nav-title", label));
+      const label = canonicalNavigation() && ["TB_L0","EC_L0"].includes(layer.id) ? "原始解析" : layer.title;
+      button.append(node("span", "nav-layer", (canonicalNavigation() ? (["TB_L0","EC_L0"].includes(layer.id) ? "EXP/L0" : layerDisplay(layer.id).split(" ").pop()) : layer.id.slice(-2))), node("span", "nav-title", label));
       const indicator = navigationIndicator(state.run?.stages?.[layer.id]);
       button.title = `${layerDisplay(layer.id)} · ${layer.title} · ${indicator.label}`;
       button.setAttribute("aria-label", `${layerDisplay(layer.id)} ${layer.title}，状态：${indicator.label}`);
@@ -516,9 +527,12 @@ function shortDate(value) { return value ? new Date(value).toLocaleString("zh-CN
 function renderRunOptions() {
   const payload = state.run?.payload || $("payload").value;
   const runs = (state.bootstrap?.runs || []).filter(run => run.payload === payload);
-  const select = clear($("run-select")); select.append(new Option(runs.length ? "选择任务" : "暂无任务", ""));
+  const select = clear($("run-select")); select.append(new Option(runs.length ? "选择任务" : "暂无个人任务", ""));
   const names = runs.map(run => cleanRunName(run.name, run.payload) || shortDate(run.created_at));
-  runs.forEach((run, index) => { const option = new Option(`${names[index]}${names.filter(name => name === names[index]).length > 1 ? ` · ${shortDate(run.created_at)}` : ""}`, run.id); option.title = run.name || run.id; select.append(option); });
+  runs.forEach((run, index) => { const option = new Option(`个人 · ${names[index]}${names.filter(name => name === names[index]).length > 1 ? ` · ${shortDate(run.created_at)}` : ""}`, run.id); option.title = [run.name || run.id, run.products_dir && `本任务产品：${run.products_dir}`, run.source?.product_dir && `导入来源：${run.source.product_dir}`].filter(Boolean).join("\n"); select.append(option); });
+  const upstream = new Option("从上游产物开始…", upstreamRunAction);
+  upstream.title = state.bootstrap?.defaults?.product_dir || "选择共享上游产品目录并创建个人任务";
+  select.append(upstream);
   select.value = state.run?.id || "";
 }
 function savedView(runId = state.run?.id) {
@@ -565,11 +579,11 @@ function renderStage() {
   if (!state.run) return;
   ++state.ecToken;
   const layer = activeLayer(); const stage = state.run.stages?.[layer.id] || {};
-  $("stage-number").textContent = (nativeContract() ? (["TB_L0","EC_L0"].includes(layer.id) ? "EXP/L0" : layerDisplay(layer.id).split(" ").pop()) : layer.id.slice(-2));
+  $("stage-number").textContent = (canonicalNavigation() ? (["TB_L0","EC_L0"].includes(layer.id) ? "EXP/L0" : layerDisplay(layer.id).split(" ").pop()) : layer.id.slice(-2));
   $("stage-title").textContent = layer.heading;
-  $("stage-description").textContent = nativeContract() ? layer.process : stage.purpose || layer.description;
-  $("stage-input").textContent = valueText(nativeContract() ? layer.input : stage.input || layer.input);
-  $("stage-output").textContent = valueText(nativeContract() ? layer.output : stage.output || layer.output);
+  $("stage-description").textContent = canonicalNavigation() ? layer.process : stage.purpose || layer.description;
+  $("stage-input").textContent = valueText(canonicalNavigation() ? layer.input : stage.input || layer.input);
+  $("stage-output").textContent = valueText(canonicalNavigation() ? layer.output : stage.output || layer.output);
   $("stage-dependency").textContent = valueText(stage.dependencies || layer.dependency);
   const status = stage.stale && normalizedStatus(stage.status) === "succeeded" ? "stale" : normalizedStatus(stage.status);
   $("stage-status").replaceWith(Object.assign(badge(status), { id: "stage-status" }));
@@ -601,7 +615,7 @@ function renderDependencies() {
   const dependency = state.run.ec_dependency;
   const current = state.run.tb_version;
   let text = dependency ? versionText(dependency.tb_version || dependency.version || dependency.tb_corrfile || dependency) : "尚未生成本次 EC 校正";
-  $("ec-version").textContent = `本次 EC L1 绑定：${text}`;
+  $("ec-version").textContent = `本次 ${layerDisplay("EC_L1").replace("_", " ")} 绑定：${text}`;
   $("ec-version").title = text;
   const ecLayer = state.layer.startsWith("EC"), displayedTb = ecLayer ? state.run.selected_tb : current;
   const displayedTbLabel = ecLayer ? `TB 参数：${displayedTb ? versionText(displayedTb) : "未选择"}` : `版本 ${versionText(current)}`;
@@ -1651,6 +1665,7 @@ async function bootstrap() {
 }
 
 function openCreateDialog(payload = $("payload").value) {
+  $("dataset-dialog-title").textContent = "选择数据与产品";
   const dataset = payload === state.run?.payload ? state.run?.dataset : [...state.datasets, ...(state.bootstrap?.datasets || [])].find(item => datasetMatchesPayload(item,payload));
   if (!state.datasetDialogReady || state.datasetDialogRunId !== state.run?.id || state.datasetDialogPayload !== payload) {
     $("dataset-raw-dir").value = dataset?.raw_dir || "";
@@ -1666,6 +1681,34 @@ function openCreateDialog(payload = $("payload").value) {
   $("dataset-create-error").hidden = true; $("new-run-dialog").showModal(); sourceLibraryRefresh().catch(datasetError);
   refreshPersonalTrials().catch(datasetError);
   if (state.datasetPathsDirty) datasetPathsChanged();
+}
+function openUpstreamRunDialog(payload = $("payload").value) {
+  state.datasetDialogReady = false;
+  openCreateDialog(payload);
+  $("dataset-dialog-title").textContent = "从上游产物创建任务";
+  const defaults = state.bootstrap?.defaults || {};
+  const path = value => value?.replace(/\\/g, "/").replace(/\/+$/, "");
+  const shared = path(defaults.product_dir);
+  const candidates = (state.bootstrap?.datasets || []).filter(item => shared && datasetMatchesPayload(item, payload)
+    && path(item.product_dir) === `${shared}/${item.source_payload || item.payload}`);
+  const upstream = candidates.find(item => path(item.raw_dir) === path(state.run?.dataset?.raw_dir)) || candidates[0];
+  if (upstream) {
+    $("dataset-raw-dir").value = upstream.raw_dir || "";
+    $("dataset-product-dir").value = upstream.product_dir;
+    if (!state.datasets.some(item => item.id === upstream.id)) state.datasets = [...state.datasets, upstream];
+    state.datasetPathsDirty = false;
+    renderDatasetOptions(payload);
+    $("dataset-select").value = upstream.id;
+    updateSelectedDataset();
+    $("new-run-form").querySelector('[type="submit"]').disabled = false;
+    $("dataset-scan-state").textContent = "已选择共享上游产物";
+  } else {
+    $("dataset-raw-dir").value = defaults.raw_dir || "";
+    $("dataset-product-dir").value = defaults.product_dir || "";
+    datasetPathsChanged();
+    $("dataset-scan-state").textContent = "扫描上游目录后，创建个人任务";
+  }
+  renderRunOptions();
 }
 function datasetPathsChanged() {
   state.datasetPathsDirty = true; state.datasetScanToken = (state.datasetScanToken || 0) + 1;
@@ -2012,7 +2055,8 @@ function ecPointStatus(point) {
   if (isExcluded(point)) return "人工屏蔽";
   if (point.fit_status === "model_pending" || point.unsupported_spectral_model) return "模型待定";
   const reasons = point.quality_reasons || [], used = pointUsage(point);
-  const label = used === true ? "参与 L3 拟合" : used === false ? depositedECFit() ? "候选点 · 未参与刻度" : "未参与 L3 · 无可用参数" : "尚未标记拟合状态";
+  const level = canonicalNavigation() ? "L2" : "L3";
+  const label = used === true ? `参与 ${level} 拟合` : used === false ? depositedECFit() ? "候选点 · 未参与刻度" : `未参与 ${level} · 无可用参数` : "尚未标记拟合状态";
   return `${label}${reasons.length || hasQualityWarning(point) ? ` · 疑似问题${reasons.length ? `：${reasons.join(" · ")}` : ""}` : ""}`;
 }
 
@@ -2045,8 +2089,8 @@ async function renderEcOverview() {
   const edges = calibrationPoints.filter(point => point.feature === "compton_edge" || isComptonFit(point)
     || point.gamma_energy_keV != null && point.feature !== "photopeak").length;
   $("surface-caption").textContent = depositedCalibration
-    ? `光电峰 ${calibrationPoints.length - edges} · 康普顿边 ${edges} · R² ${number(data.params.rsquared, 4)}${uncorrected ? " · 未作温偏校正" : ""}` : "";
-  $("point-count").textContent = `${points.filter(isUsed).length} / ${points.length} 参与 L3`;
+    ? `光电峰 ${calibrationPoints.length - edges} · 康普顿边 ${edges} · R² ${number(data.params.rsquared, 4)}${uncorrected ? " · 未作温偏校正" : ""}${Array.isArray(data.params.source_holdout) ? " · 复核中" : ""}` : "";
+  $("point-count").textContent = `${points.filter(isUsed).length} / ${points.length} 参与 ${canonicalNavigation() ? "L2" : "L3"}`;
   $("residual-metric").textContent = "";
   renderEcParams();
 }
@@ -2057,7 +2101,7 @@ function renderEcParams() {
   const display = (value) => Array.isArray(value) ? value.map((n) => number(n, 7)).join(" · ") : number(value, 7);
   const difference = (before, after) => before !== null && before !== undefined && after !== null && after !== undefined && Number.isFinite(Number(before)) && Number.isFinite(Number(after)) ? Number(after) - Number(before) : null;
   for (const key of new Set([...Object.keys(baseline), ...Object.keys(params)])) {
-    if (["channel", "calibration_model", "energy_quantity", "correction", "calibration_points"].includes(key)) continue;
+    if (["channel", "calibration_model", "energy_quantity", "correction", "calibration_points", "source_holdout"].includes(key)) continue;
     const before = baseline[key], after = params[key];
     if (typeof after === "object" && !Array.isArray(after) && after !== null) continue;
     const delta = Array.isArray(before) && Array.isArray(after) ? after.map((n, i) => difference(before[i], n)) : difference(before, after);
@@ -2067,6 +2111,10 @@ function renderEcParams() {
   clear($("parameter-table")).append(table);
   const diagnostics = clear($("fit-diagnostics"));
   diagnostics.append(node("span", "", `初始：${data.baseline?.version || "无基线"} · 当前：${data.version || "尚未生成"}`), node("span", "", "数组顺序为 [a, b, c]；Δ = 当前 − 基线。能量模型沿用 E=f(ADC)。"));
+  if (params.calibration_model === "deposited_energy" && Array.isArray(params.source_holdout)) {
+    const deviations = params.source_holdout.map(item => item.max_abs_keV).filter(Number.isFinite).map(Math.abs);
+    diagnostics.append(node("span", "", `整源留出最大偏差 ${number(deviations.length ? Math.max(...deviations) : null, 3)} keV`));
+  }
 }
 
 async function selectEcPoint(point) {
@@ -2116,6 +2164,7 @@ async function selectEcPoint(point) {
   const holder = clear($("spectrum-params"));
   if (!raw) for (const [label, value] of [[isComptonFit(fit) ? "康普顿边 / ADC" : "峰位 / ADC", `${number(fit.center, 3)} ± ${number(fit.center_err, 3)}`], [isComptonFit(fit) ? "展宽 σ / ADC" : "σ / ADC", number(fit.sigma, 3)], [nativeContract() ? "约化 χ²" : "R²", number(nativeContract() ? (fit.redchi ?? fit.chi2_reduced ?? fit.fit_quality?.redchi) : fit.rsquared, 5)], ["拟合模型", isComptonFit(fit) ? "Klein–Nishina · 高斯展宽" : fit.fit_mode || "—"]]) { const item = node("div", "param-item"); item.append(node("span", "", label), node("strong", "", value)); holder.append(item); }
   if (!raw && isComptonFit(fit)) for (const [label, value] of [["γ 能量 / keV", ecLineEnergy(fit)], ["康普顿边能量 / keV", fit.edge_energy_keV ?? fit.E]]) { const item = node("div", "param-item"); item.append(node("span", "", label), node("strong", "", number(value, 3))); holder.append(item); }
+  if (!raw && isComptonFit(fit)) { const item = node("div", "param-item wide"); item.append(node("span", "", "复核状态"), node("strong", "", "康普顿响应拟合 · 刻度复核中")); holder.append(item); }
   if (!raw && nativeContract()) for (const [label,value] of [["主谱曝光 / s",fit.primary_exposure_s],["本底曝光 / s",fit.background_exposure_s]]) {
     const item=node("div","param-item"); item.append(node("span","",label),node("strong","",number(value,3))); holder.append(item);
   }
@@ -2136,7 +2185,7 @@ function renderSpectrumProvenance(spectrum) {
   const mismatch = evidence.matches_selected === false;
   const warning = (text) => { status.hidden = false; status.append(node("p", "evidence-warning", text)); };
   if (evidence.matches_selected === true) status.append(badge("succeeded", "谱文件 TB 依赖匹配所选版本"));
-  else if (mismatch) warning("TB 参数已更换，运行当前文件的 EC L1 应用校正。");
+  else if (mismatch) warning(`TB 参数已更换，运行当前文件的 ${layerDisplay("EC_L1").replace("_", " ")} 应用校正。`);
   else status.append(node("p", "evidence-unknown", selected ? "TB 参数未记录" : "未选择 TB 参数"));
   const fitKnown = Object.prototype.hasOwnProperty.call(spectrum, "fit_input_verified");
   if (fitKnown && spectrum.fit_input_verified === false) warning("谱已更新，请重新拟合当前能峰。");
@@ -2301,7 +2350,7 @@ function renderPipelinePlan() {
 function openPipelineDialog() {
   document.querySelector(".pipeline-menu").open=false;
   ensurePipelineDialog(); const family=state.layer.slice(0,2), raw=state.run.inventory?.raw || {}, rows=raw.reading_preview?.rows || [];
-  $("pipeline-mode").querySelector('option[value="ec"]').textContent = nativeContract() ? "EC 当前文件 · L0 → corr → L1" : "EC 当前文件 · L0 → L2";
+  $("pipeline-mode").querySelector('option[value="ec"]').textContent = canonicalNavigation() ? "EC 当前文件 · L0 → corr → L1" : "EC 当前文件 · L0 → L2";
   $("pipeline-mode").value=family==="TB" ? "tb" : "ec";
   for (const type of ["tb","ec"]) {
     const select=clear($("pipeline-"+type+"-file"));
@@ -2540,7 +2589,7 @@ $("close-dialog").addEventListener("click", () => $("new-run-dialog").close());
 $("cancel-new-run").addEventListener("click", () => $("new-run-dialog").close());
 $("new-run-form").addEventListener("submit", createRun);
 $("new-run-form").addEventListener("input", () => { $("dataset-create-error").hidden=true; });
-$("run-select").addEventListener("change", handleError((event) => openRun(event.target.value)));
+$("run-select").addEventListener("change", handleError((event) => event.target.value === upstreamRunAction ? openUpstreamRunDialog() : openRun(event.target.value)));
 $("dataset-open-run").addEventListener("click", handleError(async () => {
   const id = $("dataset-run-select").value;
   if (!id) return;

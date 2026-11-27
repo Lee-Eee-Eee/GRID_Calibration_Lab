@@ -73,6 +73,18 @@ def _tb_config(state):
     return load_profile(state["acquisition"]).get("fitting", {}).get("plastic_tb_gain", {})
 
 
+def _navigation_contract(adapter, payload):
+    """Layer naming is independent of the processor's scientific contract."""
+    if (adapter.acquisition or {}).get("analysis_contract") == "cali_proc@0.5":
+        return "cali_proc@0.5"
+    response = adapter.response_config()
+    if (str(adapter.detector_payload(payload)).upper() in ("10B", "11B")
+            and response.get("enabled") is True
+            and response.get("plastic_tb_correction") == "gain_surface"):
+        return "cali_proc@0.5"
+    return None
+
+
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -704,6 +716,9 @@ class Workbench(LayerInputRouting):
                 runs.append({
                     **{k: state.get(k) for k in ("id", "payload", "created_at", "name")},
                     "dataset_id": (state.get("dataset") or {}).get("id"),
+                    "products_dir": str(path.parent / "products" / state["payload"]),
+                    "source": {key: (state.get("dataset") or {}).get(key)
+                               for key in ("raw_dir", "product_dir")},
                 })
         catalog = self.catalog.saved() or self.catalog.scan()
         self._annotate_datasets(catalog)
@@ -1191,8 +1206,8 @@ class Workbench(LayerInputRouting):
                     if spec.get("stems"):
                         spec["stems"] = sorted({aliases.get(stem, stem) for stem in spec["stems"]})
             if "contract_layer" in spec:
-                if self.view(run_id).get("analysis_contract") != "cali_proc@0.5":
-                    raise ValueError("此试算尚未采用新规范")
+                if not _navigation_contract(self.adapter_for(state), state["payload"]):
+                    raise ValueError("此试算尚未采用规范层级导航")
                 if spec["contract_layer"] not in CONTRACT_LAYERS:
                     raise ValueError("未知规范处理层")
                 spec = {**spec, "layer": CONTRACT_LAYERS[spec["contract_layer"]]}
@@ -2074,11 +2089,17 @@ class Workbench(LayerInputRouting):
         products = self._products_for_layer(state, layer, channel)
         result = ECInspector(adapter).overview(state["payload"], products, channel,
                                                points=self._ec_points(state, channel, adapter, products))
-        deposited_model = (result.get("params") or {}).get("calibration_model") == "deposited_energy"
+        calibration_model = (result.get("params") or {}).get("calibration_model")
+        deposited_model = calibration_model == "deposited_energy"
+        piecewise_model = calibration_model == "piecewise_odr"
+        split_low = result.get("energy_split", 49.)
+        split_high = result.get("energy_split_high") or (55. if piecewise_model else split_low)
         for point in result["points"]:
             point["actual_used"] = point.get("used", False)
             point["excluded"] = point["id"] in state["config"].get("ec_excluded", [])
             eligible = not deposited_model or point.get("deposition_anchor") is True or point.get("fit_mode") == "compton_kn"
+            if piecewise_model:
+                eligible = point["E"] < split_low or point["E"] >= split_high
             point["draft_used"] = eligible and point.get("quality_pass", False) and not point["excluded"]
             point["used"] = point["actual_used"] and not point["excluded"]
             point["draft_window"] = state["config"].get("ec_windows", {}).get(point["id"]) or point.get("draft_window")
@@ -2163,6 +2184,7 @@ class Workbench(LayerInputRouting):
         root = self.root(run_id)
         payload = state["payload"]
         adapter = self.adapter_for(state)
+        navigation_contract = _navigation_contract(adapter, payload)
         artifacts = []
         stages = {}
         for layer in LAYERS:
@@ -2219,12 +2241,13 @@ class Workbench(LayerInputRouting):
                     )
         state.update(
             analysis_contract=(adapter.acquisition or {}).get("analysis_contract"),
+            navigation_contract=navigation_contract,
             spectral_models={"plastic_compton": adapter.response_config().get("enabled") is True,
                              "plastic_tb_gain": adapter.plastic_tb_config().get("method") == "spectral_alignment",
                              "plastic_tb_correction": adapter.response_config().get("plastic_tb_correction")},
             contract_stages={name: {**stages[internal], "processor_operation": internal}
                              for name, internal in CONTRACT_LAYERS.items()}
-            if (adapter.acquisition or {}).get("analysis_contract") == "cali_proc@0.5" else None,
+            if navigation_contract else None,
             stages=stages,
             artifacts=artifacts,
             dependency_stale=self.stale(state),
@@ -2250,6 +2273,12 @@ class Workbench(LayerInputRouting):
                 *state.get("import_warnings", []),
                 "EC L2 按 ADC 误差进行固定能量锚的分段 ODR：E=f(ADC)；分辨率保存为比例。",
                 "TB 与 EC 的谱密度分别为 Counts/ADC 和 Counts/(s·ADC)，曝光依据原生 timestamp1。",
+            ]
+        elif adapter.response_config().get("crystal_ec_fit") == "piecewise_odr":
+            state["scientific_notes"] = [
+                *state.get("import_warnings", []),
+                "晶体 CH0–2 分别拟合低能与高能段 E=f(ADC)，采用 ADC 误差加权 ODR，过渡区不参与拟合。",
+                "塑料 CH3 使用沉积能量锚点与康普顿边拟合能量刻度；谱与温偏校正沿用本载荷处理配置。",
             ]
         if compact:
             state["input_bindings"] = {layer: {key: summary(value) for key, value in slots.items()}

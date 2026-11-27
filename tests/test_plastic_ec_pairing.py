@@ -269,3 +269,15 @@ def test_cobalt_endpoints_share_one_fit_and_covariance_for_the_same_scope(tmp_pa
     assert covariance[0, 1] == pytest.approx(first["center_err"] * second["center_err"])
     assert covariance[1, 1] == pytest.approx(second["center_err"]**2)
     assert result["outputs"][0]["points_updated"] == ["10B:ec:src_Co60:3:1173.23", "10B:ec:src_Co60:3:1332.49"]
+    if automatic:
+        point = "10B:ec:src_Co60:3:1332.49"
+        update = processor.process(root / "10B/ec/L1", {
+            "only_point": point, "ec_windows": {point: {"lo": 310., "hi": 760.}},
+            "peak_detection": {"expected_center": 520., "expected_energy_keV": 1173.228},
+        })
+        assert not update["errors"], update["errors"]
+        assert update["outputs"][0]["points_updated"] == [point]
+        saved = read_json(root / "10B/ec/L2/json/src_Co60_fit_results.l2.json")
+        assert next(row for row in saved if row["gamma_energy_keV"] == 1173.228) == first
+        revised = next(row for row in saved if row["gamma_energy_keV"] == 1332.492)
+        assert (revised["lo"], revised["hi"]) == (310., 760.)

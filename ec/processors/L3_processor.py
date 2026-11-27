@@ -63,6 +63,7 @@ class ECL3Processor:
         self.analysis_config = bundle.get("ec_l2", bundle)
         peak_sets = normalize_peak_sets(cfg.get("ec_peak_sets", {}))
         e_cut = float(cfg.get("energy_split_low", 50.2))
+        crystal_odr = self.response_config.get("crystal_ec_fit") == "piecewise_odr"
 
         results: Dict[str, Any] = {
             "payload": self.payload_name,
@@ -159,6 +160,8 @@ class ECL3Processor:
                 try:
                     if self.analysis_contract:
                         self._fit_channel_native(ch, ch_data, ts, cfg, results)
+                    elif crystal_odr and ch < 3:
+                        self._fit_crystal_odr(ch, ch_data, ts, results)
                     elif ch == 3 and self.response_config.get("plastic_tb_correction") == "uncorrected":
                         self._fit_plastic_high(ch, ch_data, ch_data_raw, ts, results)
                     elif ch == 3 and self.response_config.get("plastic_tb_correction") == "gain_surface":
@@ -183,7 +186,7 @@ class ECL3Processor:
                 {
                     "timestamp": ts,
                     "payload": self.payload_name,
-                    "energy_split": e_cut,
+                    "energy_split": results["energy_split"],
                     "calibration_params": results["calibration_params"],
                     "analysis_contract": self.analysis_contract,
                     "energy_split_high": results.get("energy_split_high"),
@@ -318,6 +321,30 @@ class ECL3Processor:
             name = f"{timestamp}_{self.payload_name}_{quantity}_fit_ch{ch}.l3.png"
             self._plot_native_model(ch, rows, record, low, high, quantity, self.layout.get_ec_l3_figure(name))
             results["output_figures"].append(name)
+
+    def _fit_crystal_odr(self, channel, rows, timestamp, results):
+        """Fit the reviewed crystal bands without reinterpreting the input spectra."""
+        self._fit_channel_native(channel, rows, timestamp, {
+            "energy_split_low": 49., "energy_split_high": 55.,
+        }, results)
+        record = results["calibration_params"][str(channel)]
+        anchors = []
+        for row in rows:
+            energy = row["E"]
+            band = "low" if energy < results["energy_split"] else "high" if energy >= results["energy_split_high"] else None
+            if band is None or not record[f"EC_{band}"]:
+                continue
+            anchors.append({
+                "point_id": self._point_id(row), "energy_keV": energy, "center_ADC": row["center"],
+                "residual_keV": float(energy - np.polyval(record[f"EC_{band}"], row["center"])),
+            })
+        energy = np.asarray([point["energy_keV"] for point in anchors])
+        total = float(np.sum((energy - np.mean(energy))**2)) if anchors else 0.
+        ss_res = sum(point["residual_keV"]**2 for point in anchors)
+        record.update(calibration_model="piecewise_odr", energy_quantity="photon_keV",
+                      n_points=len(anchors), calibration_points=anchors,
+                      rsquared=1 - ss_res / total if total else None)
+        write_json(self.layout.get_ec_l3_json(f"{timestamp}_{self.payload_name}_ec_coef_ch{channel}.l3.json"), record)
 
     @staticmethod
     def _inverse_energy(parameters, energy):
@@ -462,25 +489,11 @@ class ECL3Processor:
         sources = [d["source"] for d in ch_data]
 
         if len(ch_data) >= 3:
-            ec_result = self._fit_quadratic_weighted(centers, energies, center_errs)
-            a_val = ec_result.params["a"].value
-            adc_min, adc_max = float(np.min(centers)), float(np.max(centers))
-            deriv_lo = 2 * a_val * adc_min + ec_result.params["b"].value
-            deriv_hi = 2 * a_val * adc_max + ec_result.params["b"].value
-            if deriv_lo <= 0 or deriv_hi <= 0:
-                print(f"  EC L3 ch{ch}: quadratic non-monotonic (a={a_val:.6f}), falling back to linear")
-                from lmfit.models import LinearModel
-                lin_mod = LinearModel()
-                lin_params = lin_mod.guess(energies, x=centers)
-                ec_result = lin_mod.fit(energies, lin_params, x=centers, weights=1.0 / center_errs)
-                ch_result["EC_low"] = [0.0, ec_result.params["slope"].value, ec_result.params["intercept"].value]
-                ch_result["EC_low_err"] = [0.0, ec_result.params["slope"].stderr or 0.0, ec_result.params["intercept"].stderr or 0.0]
-            else:
-                ch_result["EC_low"] = [a_val, ec_result.params["b"].value, ec_result.params["c"].value]
-                ch_result["EC_low_err"] = [ec_result.params["a"].stderr or 0.0, ec_result.params["b"].stderr or 0.0, ec_result.params["c"].stderr or 0.0]
+            all_ec_result, ch_result["EC_low"], ch_result["EC_low_err"] = self._fit_monotone_energy(
+                centers, energies, center_errs,
+            )
             ch_result["EC_high"] = ch_result["EC_low"]
             ch_result["EC_high_err"] = ch_result["EC_low_err"]
-            all_ec_result = ec_result
         else:
             ch_result["EC_low"] = None
             ch_result["EC_high"] = None
@@ -518,7 +531,8 @@ class ECL3Processor:
             if edge_groups:
                 ch_result.update(calibration_model="deposited_energy", correction="gain_surface",
                                  adc_domain=[float(min(centers)), float(max(centers))],
-                                 energy_domain_keV=[float(min(energies)), float(max(energies))])
+                                 energy_domain_keV=[float(min(energies)), float(max(energies))],
+                                 source_holdout=self._source_holdout(ch_data, centers, energies, center_errs, edge_groups))
             ch_result["calibration_points"] = [
                 {"energy_keV": float(row["E"]), "center_ADC": float(row["center"]),
                  "center_std_ADC": float(row["center_err"]), "point_id": self._point_id(row),
@@ -542,6 +556,37 @@ class ECL3Processor:
 
         ch_json_path = self.layout.get_ec_l3_json(f"{ts}_{self.payload_name}_ec_coef_ch{ch}.l3.json")
         write_json(ch_json_path, ch_result)
+
+    def _fit_monotone_energy(self, centers, energies, center_errs):
+        model = self._fit_quadratic_weighted(centers, energies, center_errs)
+        slope = 2 * model.params["a"].value * np.array([centers.min(), centers.max()]) + model.params["b"].value
+        if np.any(slope <= 0):
+            from lmfit.models import LinearModel
+
+            linear = LinearModel()
+            model = linear.fit(energies, linear.guess(energies, x=centers), x=centers, weights=1. / center_errs)
+            keys = ("slope", "intercept")
+            return model, [0., *(model.params[key].value for key in keys)], [0., *(model.params[key].stderr or 0. for key in keys)]
+        keys = ("a", "b", "c")
+        return model, [model.params[key].value for key in keys], [model.params[key].stderr or 0. for key in keys]
+
+    def _source_holdout(self, rows, centers, energies, errors, edge_groups):
+        diagnostics = []
+        for source in sorted(edge_groups):
+            held = np.asarray([row["file"] == source for row in rows])
+            if np.count_nonzero(~held) < 3:
+                continue
+            try:
+                _, coefficients, _ = self._fit_monotone_energy(centers[~held], energies[~held], errors[~held])
+            except (ValueError, RuntimeError):
+                continue
+            residuals = energies[held] - np.polyval(coefficients, centers[held])
+            diagnostics.append({"source": self._energy_key({"file": source}),
+                                "max_abs_keV": float(np.max(np.abs(residuals))),
+                                "points": [{"point_id": self._point_id(row), "residual_keV": float(residual)}
+                                           for row, residual in zip((row for row, keep in zip(rows, held) if keep),
+                                                                    residuals, strict=True)]})
+        return diagnostics
 
 
     # ------------------------------------------------------------------ #

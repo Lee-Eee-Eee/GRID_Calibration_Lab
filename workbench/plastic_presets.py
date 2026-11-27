@@ -209,6 +209,7 @@ def build_plastic_profile(payload: str, raw_root: Path, *, shared_root: Path | N
         }
         profile["fitting"]["plastic_compton"].update(
             plastic_tb_correction="gain_surface", xray_anchor_raw_adc=dict(_XRAY_ANCHORS[payload]),
+            crystal_ec_fit="piecewise_odr",
         )
     profile["reading_basis"] = {
         "payload": payload,

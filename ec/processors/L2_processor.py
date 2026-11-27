@@ -304,9 +304,18 @@ class ECL2Processor:
                         raise ValueError(f"Configure finite positive peak energies for source {source_name}")
                 manual_windows = (src_windows.get(source_name, {}) if data_type == "src" and source_name else {})
                 self._active_analysis = configured_analysis
-                if only_point and not any(np.isclose(float(energy), only_point[2], rtol=1e-10, atol=1e-8)
-                                          for energy in peak_energies):
-                    raise ValueError(f"only_point energy {only_point[2]:g} keV is not configured for {energy_key}")
+                selected_peak = None
+                if only_point:
+                    requested_energy = only_point[2]
+                    matches = [energy for energy in peak_energies
+                               if np.isclose(float(energy), requested_energy, rtol=1e-10, atol=1e-8)]
+                    if not matches:
+                        # Existing point IDs use six significant digits. Recover
+                        # the exact energy only when that ID identifies one line.
+                        matches = [energy for energy in peak_energies if f"{float(energy):g}" == f"{requested_energy:g}"]
+                    if len(matches) != 1:
+                        raise ValueError(f"only_point energy {requested_energy:g} keV is not uniquely configured for {energy_key}")
+                    selected_peak = float(matches[0])
 
                 for ch in selected_channels:
                     if unsupported_spectral_model(self.response_payload, ch, self.response_config):
@@ -353,9 +362,8 @@ class ECL2Processor:
                         bkg_df_ch = bkg["df"]
 
                     peaks_to_fit = sorted(peak_energies) if data_type == "src" else [float(peak_energies[0])]
-                    if only_point:
-                        peaks_to_fit = [energy for energy in peaks_to_fit
-                                        if np.isclose(float(energy), only_point[2], rtol=1e-10, atol=1e-8)]
+                    if selected_peak is not None:
+                        peaks_to_fit = [selected_peak]
                     prev_center: float | None = None
                     prev_energy: float | None = None
                     compton_fits = {}
@@ -502,7 +510,9 @@ class ECL2Processor:
                             "channel": int(ch),
                             "E": float(fit.get("E", peak_E)),
                             "feature": fit.get("feature", "photopeak"),
-                            **({"deposition_anchor": True} if low_anchor is not None
+                            **({"deposition_anchor": True} if (low_anchor is not None or
+                               (full_plastic_ec and plastic_channel and not compton and not cfg.get("automatic_window")
+                                and point_id in cfg.get("ec_windows", {})))
                                and fit["fit_quality"].get("delta_bic_background", 0.) >= 6
                                and (fit["fit_quality"].get("amplitude_snr") or 0.) >= 3
                                and not fit["fit_quality"].get("center_at_boundary") else {}),

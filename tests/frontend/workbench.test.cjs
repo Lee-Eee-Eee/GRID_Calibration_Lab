@@ -685,7 +685,7 @@ test('trial choices contain only the selected payload with concise labels and pr
     ] };
     renderRunOptions();
   `);
-  assert.deepEqual(ui.element('run-select').options.map(option => option.text), ['选择任务', '新协议验收', '窗口复核']);
+  assert.deepEqual(ui.element('run-select').options.map(option => option.text), ['选择任务', '个人 · 新协议验收', '个人 · 窗口复核', '从上游产物开始…']);
   assert.equal(ui.element('run-select').value, 'ten-b');
   assert.equal(ui.run('state.bootstrap.runs[1].name'), '10B · 10B · 新协议验收（');
 });
@@ -727,9 +727,30 @@ test('duplicate concise trial names remain distinguishable by their creation dat
     ] };
     renderRunOptions();
   `);
-  const labels = ui.element('run-select').options.slice(1).map(option => option.text);
+  const labels = ui.element('run-select').options.slice(1, -1).map(option => option.text);
   assert.notEqual(labels[0], labels[1]);
-  assert.ok(labels.every(label => label.startsWith('复核 · ')));
+  assert.ok(labels.every(label => label.startsWith('个人 · 复核 · ')));
+});
+
+test('upstream task creation picks matching shared products instead of the open personal run', () => {
+  const ui = controller();
+  ui.run(`
+    sourceLibraryRefresh = async () => {}; registryDatasetSelection = async () => {};
+    const current = {id:'owned',payload:'11B',raw_dir:'/raw/11B',product_dir:'/home/runs/x/products/11B'};
+    state.run = {id:'x',payload:'11B',dataset:current};
+    state.datasets = [
+      current,
+      {id:'shared-other-raw',payload:'11B',raw_dir:'/old/11B',product_dir:'/shared/11B'},
+      {id:'shared-current-raw',payload:'11B',raw_dir:'/raw/11B',product_dir:'/shared/11B'},
+    ];
+    state.bootstrap = {defaults:{raw_dir:'/raw',product_dir:'/shared'},datasets:state.datasets,
+                       runs:[{id:'x',payload:'11B',dataset_id:'owned'}]};
+    openUpstreamRunDialog('11B');
+  `);
+  assert.equal(ui.element('dataset-select').value, 'shared-current-raw');
+  assert.equal(ui.element('dataset-product-dir').value, '/shared/11B');
+  assert.equal(ui.element('dataset-raw-dir').value, '/raw/11B');
+  assert.equal(ui.run('state.datasetPathsDirty'), false);
 });
 
 test('trial creation failure appears inside the dialog and receives focus', async () => {
