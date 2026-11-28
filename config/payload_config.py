@@ -114,7 +114,7 @@ TB_PROCESS_PARAMS = {
 
 # EC标定处理参数
 EC_PROCESS_PARAMS = {
-    "bin_width": 4.0,  # keV
+    "bin_width": 4.0,  # ADC
     "energy_split_low": 49.0,  # keV
     "energy_split_high": 51.0,  # keV
     "ref_temp": 25.0,  # 参考温度 °C

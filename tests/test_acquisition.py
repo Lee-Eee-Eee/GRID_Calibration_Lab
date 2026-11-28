@@ -98,6 +98,19 @@ def test_custom_xray_filename_keeps_canonical_downstream_stem(tmp_path):
     assert result["rows"][0]["energy_keV"] == 59.54
 
 
+def test_10b_55p1_filenames_are_paired_without_dropping_the_energy(tmp_path):
+    profile = default_profile("10B")
+    profile["discovery"]["rules"] = [profile["discovery"]["rules"][1]]
+    for channel, number in [(0, "009"), (1, "008"), (2, "010")]:
+        packet(tmp_path, f"x_data/{number}_observe_55p1_ch{channel}.dat")
+        packet(tmp_path, f"x_data/{number}_hk_55p1_ch{channel}.dat")
+    result = discover(tmp_path, profile)
+    assert not result["errors"]
+    assert sorted((row["channel"], row["energy_keV"], row["stem"]) for row in result["rows"]) == [
+        (channel, 55.1, f"55.1keV_ch{channel}") for channel in range(3)
+    ]
+
+
 def test_empty_cut_never_hides_valid_input_and_nonempty_cut_is_preferred(tmp_path):
     for name in ("40-ch0-001.event.dat", "40-ch0-ecu_001.hk"):
         packet(tmp_path, "X/" + name)

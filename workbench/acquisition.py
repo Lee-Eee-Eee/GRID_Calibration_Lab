@@ -122,8 +122,8 @@ def default_profile(profile: str | None = None) -> dict:
              "hk_regex": r"^(?P<key>\d+)_hk_(?P<temp>m?-?\d+(?:\.\d+)?)C_(?P<bias>\d+)\.dat$",
              "metadata_regex": None, "prefer_suffix": ""},
             {"kind": "xray", "directory": "x_data",
-             "event_regex": r"^(?P<key>\d+)_observe_(?P<energy>\d+(?:\.\d+)?)_ch(?P<channel>\d)\.dat$",
-             "hk_regex": r"^(?P<key>\d+)_hk_(?P<energy>\d+(?:\.\d+)?)_ch(?P<channel>\d)\.dat$",
+             "event_regex": r"^(?P<key>\d+)_observe_(?P<energy>\d+(?:[.p]\d+)?)_ch(?P<channel>\d)\.dat$",
+             "hk_regex": r"^(?P<key>\d+)_hk_(?P<energy>\d+(?:[.p]\d+)?)_ch(?P<channel>\d)\.dat$",
              "metadata_regex": None, "prefer_suffix": ""},
             {"kind": "source", "directory": "src_data",
              "event_regex": r"^(?P<key>073)_observe_(?P<source>Cs137)\.dat$",
@@ -410,11 +410,17 @@ def _float_label(value, label):
     return _number(value, label)
 
 
+def _xray_energy(value):
+    if isinstance(value, str):
+        value = value.replace("p", ".")
+    return _number(value, "X 射线能量", positive=True)
+
+
 def _pair_key(groups: dict) -> str:
     if groups.get("key"):
         return _signature(groups["key"])
     if groups.get("energy") and groups.get("channel", groups.get("ch")) is not None:
-        return f"{float(groups['energy']):g}:ch{int(groups.get('channel', groups.get('ch')))}"
+        return f"{_xray_energy(groups['energy']):g}:ch{int(groups.get('channel', groups.get('ch')))}"
     return f"{_signature(groups.get('source'))}:{float(groups.get('exposure')):g}:{groups.get('unit', 'm').lower()}"
 
 
@@ -460,9 +466,7 @@ def _normal_row(row: dict, root: Path, profile: dict, *, from_manifest=False) ->
                     1.0 if from_manifest else conditions[f"{key}_scale"]
                 )
     if kind == "xray":
-        result["energy_keV"] = _number(
-            result.get("energy_keV", result.get("energy")), "X 射线能量", positive=True
-        )
+        result["energy_keV"] = _xray_energy(result.get("energy_keV", result.get("energy")))
         channel = _number(result.get("channel", result.get("ch")), "通道")
         if channel not in range(4):
             raise ValueError("通道必须为 0、1、2 或 3")

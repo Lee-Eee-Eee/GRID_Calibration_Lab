@@ -46,7 +46,7 @@ from ..ec.processors.L2_processor import ECL2Processor
 from ..ec.processors.L3_processor import ECL3Processor
 from ..tb.processors.L0_processor import TBL0Processor
 from ..tb.processors.L1_processor import TBL1Processor
-from ..tb.processors.L2_processor import TBL2Processor
+from ..tb.processors.L2_processor import TBL2Processor, relative_residual_percent
 from .acquisition import discover, tb_histogram_config, validate_profile
 from .datasets import DatasetCatalog, validate_payload
 from .dependencies import tb_package
@@ -680,6 +680,7 @@ class ComputeAdapter:
             prediction = float(evaluator(np.array([point["temp"]]), np.array([point["bias"]]), params)[0])
             point["predicted"] = prediction
             point["residual"] = point["center"] - prediction
+            point["residual_percent"] = float(relative_residual_percent(point["center"], prediction))
             point["excluded"] = point["id"] in excluded
             point["used"] = (
                 not point["excluded"]
@@ -706,7 +707,7 @@ class ComputeAdapter:
         gain = evaluator(tt, vv, params)
         used = [row for row in finite if row["used"]]
         residuals = np.array([row["residual"] for row in used])
-        gains = np.array([row["center"] for row in used])
+        relative_residuals = np.array([row["residual_percent"] for row in used])
         fit_diagnostics = next((row for row in (manifest.get("fit_params") or [])
                                 if isinstance(row, dict) and row.get("channel") == channel), {})
         return _clean(
@@ -721,8 +722,8 @@ class ComputeAdapter:
                     "n_draft_points": sum(row["draft_used"] for row in finite),
                     "n_suspect": sum(row["suspect"] for row in used),
                     "rmse": np.sqrt(np.mean(residuals**2)) if used else None,
-                    "mape_percent": np.mean(np.abs(residuals / gains)) * 100 if used else None,
-                    "max_abs_percent": np.max(np.abs(residuals / gains)) * 100 if used else None,
+                    "mape_percent": np.mean(np.abs(relative_residuals)) if used else None,
+                    "max_abs_percent": np.max(np.abs(relative_residuals)) if used else None,
                     "loo_max_abs_percent": fit_diagnostics.get("loo_max_abs_percent"),
                     "loo_rms_percent": fit_diagnostics.get("loo_rms_percent"),
                     "chisquare": params.get("chisquare"),
@@ -792,21 +793,19 @@ class ComputeAdapter:
             raise ValueError(f"No finite {field} events in {path.name} ch{channel}")
         lo = min(0.0, float(np.percentile(values, 0.2)))
         hi = max(lo + 4.0, float(np.percentile(values, 99.8)))
-        energy = path.name.split("_ch", 1)[0]
-        profile = self.dataset.get("profile") if self.dataset else payload
-        window = (
-            ECL2Processor(profile or payload, product_root)
-            ._load_xray_windows()
-            .get(energy, {})
-            .get(str(channel))
-        )
-        if window:
-            # Focus the display on the existing scientific review window;
-            # overflow events remain counted and explicitly reported below.
-            lo = 0.0
-            hi = min(hi, max(160.0, float(window["hi"]) * 1.5))
-        width = max(4.0, (hi - lo) / 400)
-        counts, edges = np.histogram(values, bins=np.arange(lo, hi + width, width))
+        gagg_preview = self.detector_payload(payload) in {"10B", "11B"} and channel in (0, 1, 2)
+        if not gagg_preview:
+            energy = path.name.split("_ch", 1)[0]
+            profile = self.dataset.get("profile") if self.dataset else payload
+            window = ECL2Processor(profile or payload, product_root)._load_xray_windows().get(energy, {}).get(str(channel))
+            if window:
+                # Keep overflow counted separately when focusing on the review window.
+                lo = 0.0
+                hi = min(hi, max(160.0, float(window["hi"]) * 1.5))
+        width = EC_PROCESS_PARAMS["bin_width"] if gagg_preview else max(4.0, (hi - lo) / 400)
+        lo = math.floor(lo / width) * width if gagg_preview else lo
+        edge_count = math.ceil((hi - lo) / width)
+        counts, edges = np.histogram(values, bins=lo + width * np.arange(edge_count + 1))
         correction = metadata["tb_correction"] if layer == "EC_L1" else {}
         return _clean(
             {
@@ -823,10 +822,12 @@ class ComputeAdapter:
                 "field": field,
                 "input_quality": input_quality,
                 "tb_corrfile": correction.get("tb_corrfile"),
-                "display_range": [lo, hi],
+                "bin_width": width,
+                "display_range": [edges[0], edges[-1]],
                 "events_in_display": int(counts.sum()),
                 "events_outside_display": len(values) - int(counts.sum()),
-                "display_note": "Histogram is focused on the configured EC review window; events outside the shown ADC range are counted separately",
+                "display_note": "Histogram is limited to the main ADC range; events outside it are counted separately"
+                if gagg_preview else "Histogram is focused on the configured EC review window; events outside the shown ADC range are counted separately",
             }
         )
 

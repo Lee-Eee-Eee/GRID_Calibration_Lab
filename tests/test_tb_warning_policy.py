@@ -137,6 +137,40 @@ def test_surface_used_points_match_the_actual_aggregation_manifest(tmp_path):
     assert {point["id"] for point in surface["points"] if point.get("used")} == {"10B:good:0"}
 
 
+def test_surface_api_and_png_share_signed_percent_and_full_color_range(tmp_path, monkeypatch):
+    from matplotlib.axes import Axes
+
+    products = tmp_path / "products"
+    peaks = {
+        "a": [peak(center=800, temp=0, bias=27)],
+        "b": [peak(center=2500, temp=0, bias=29)],
+        "c": [peak(center=500, temp=20, bias=27)],
+        "d": [peak(center=2500, temp=20, bias=29)],
+    }
+    seed_records(products, peaks)
+    write_json(products / "10B/tb/L2/json/2610251200_10B_TB.l2.json", [PARAMS] * 4)
+    data = ComputeAdapter(tmp_path).surface("10B", products, 0)
+    by_stem = {point["stem"]: point for point in data["points"]}
+    fit_rows = collect(products)
+    expected = [100 * (row["gain"] - by_stem[row["file"]]["predicted"]) / row["gain"] for row in fit_rows]
+    np.testing.assert_allclose([by_stem[row["file"]]["residual_percent"] for row in fit_rows], expected)
+    assert data["diagnostics"]["max_abs_percent"] == pytest.approx(max(map(abs, expected)))
+
+    captured = {}
+    tricontourf = Axes.tricontourf
+
+    def record_contour(axes, triangulation, values, **kwargs):
+        captured.update(values=values, options=kwargs)
+        return tricontourf(axes, triangulation, values, **kwargs)
+
+    monkeypatch.setattr(Axes, "tricontourf", record_contour)
+    image = tmp_path / "residual.png"
+    TBL2Processor("10B", products)._plot_channel_fit(fit_rows, PARAMS, image, 0)
+    np.testing.assert_allclose(captured["values"], expected)
+    np.testing.assert_allclose(captured["options"]["levels"][[0, -1]], [-max(map(abs, expected)), max(map(abs, expected))])
+    assert image.read_bytes().startswith(b"\x89PNG")
+
+
 def test_current_manual_mask_changes_draft_without_rewriting_saved_membership(tmp_path):
     root, _products, adapter = surface_fixture(tmp_path)
     state = {"id": "review", "payload": "10B", "config": {"excluded": ["10B:good:0"]}, "dirty_layers": []}

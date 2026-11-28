@@ -12,6 +12,22 @@ from calibration_lib.workbench.compute import ComputeAdapter
 from calibration_lib.workbench.ec_interactive import ECInspector, point_id
 
 
+@pytest.mark.parametrize("payload", ["10B", "11B"])
+def test_gagg_raw_ec_preview_uses_the_calibration_adc_grid(tmp_path, payload):
+    products = tmp_path / "products"
+    values = np.arange(3500, dtype=float)
+    frame = pd.DataFrame({"channel": 2, "amp": values})
+    write_parquet(products / payload / "ec/L0/parquet/100keV_ch2.l0.parquet", frame)
+
+    result = ComputeAdapter(tmp_path).ec_spectrum(payload, products, "EC_L0", 2, "100keV_ch2")
+    edges = np.arange(*result["display_range"], 4.0)
+    edges = np.append(edges, result["display_range"][-1])
+    assert result["bin_width"] == 4.0
+    np.testing.assert_array_equal(result["x"], edges[:-1] + 2.0)
+    np.testing.assert_array_equal(result["y"], np.histogram(values, bins=edges)[0])
+    assert result["events_in_display"] + result["events_outside_display"] == len(frame)
+
+
 def source_fixture(root):
     rng = np.random.default_rng(919)
     signals, backgrounds = [], []

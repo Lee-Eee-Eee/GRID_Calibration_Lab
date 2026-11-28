@@ -70,8 +70,41 @@ function controller({ absentSelectors = [] } = {}) {
   return { run: source => vm.runInContext(source, context), element };
 }
 
+test('EC PNG shortcuts follow the displayed version, layer, and channel', () => {
+  const ui = controller();
+  ui.run(`
+    state.layer = 'EC_L3'; state.channel = 2;
+    const figures = [
+      ['EC_L3', '2611271836_11B_energy_fit_ch2.l3.png'],
+      ['EC_L3', '2611271836_11B_resolution_fit_ch2.l3.png'],
+      ['EC_L3', '2611271836_11B_energy_fit_ch1.l3.png'],
+      ['EC_L3', '2611271900_11B_energy_fit_ch2.l3.png'],
+      ['EC_L2', '100keV_fit.l2.png'],
+    ];
+    state.run.artifacts = figures.map(([layer, name]) => ({layer, name, url: '/' + name}));
+    renderEcPngLinks({overview:{version:'2611271836_11B_EC.l3.json', params:{}}});
+  `);
+  const links = ui.element('ec-png-links');
+  assert.deepEqual(links.children.map(link => link.href), [
+    '/2611271836_11B_energy_fit_ch2.l3.png', '/2611271836_11B_resolution_fit_ch2.l3.png',
+  ]);
+  ui.run(`state.layer = 'EC_L2'; renderEcPngLinks({point:{stem:'100keV'}})`);
+  assert.deepEqual(links.children.map(link => link.href), ['/100keV_fit.l2.png']);
+  ui.run(`renderEcPngLinks({point:{stem:'90keV'}})`);
+  assert.equal(links.hidden, true);
+});
+
 test('the controller starts without decorative pipeline help paragraphs', () => {
   assert.doesNotThrow(() => controller({ absentSelectors: ['.pipeline-menu p'] }));
+});
+
+test('TB residual hover agrees with the measured-denominator diagnostics', () => {
+  const ui = controller();
+  assert.equal(ui.run('residualPercent({center: 2500, predicted: 2450})'), 2);
+  assert.equal(ui.run('residualPercent({center: 2500, residual: -50})'), -2);
+  assert.equal(ui.run('residualPercent({residual: 50, residual_percent: null})'), NaN);
+  assert.match(ui.run('tbResidualText({center: 2500, residual: 50, residual_percent: 2})'), /50 ADC · 2%/);
+  assert.doesNotMatch(ui.run('state.surfaceMode = "residual"; selectedPointTrace(true).hovertemplate'), /ADC/);
 });
 
 test('data selection lists matching personal trials and continues the chosen trial', async () => {
@@ -1182,7 +1215,8 @@ test('plastic spectrum shows counts and draggable bounds without its old Gaussia
   assert.equal(ui.run('drawn[0].id'), 'surface-chart');
   assert.equal(ui.run('drawn[0].traces.length'), 1);
   assert.equal(ui.run('drawn[0].layout.shapes.length'), 3);
-  assert.equal(ui.run(`$('l1-spectrum-legend').dataset.fitAvailable`), 'false');
+  assert.ok(ui.element('fitted-spectrum-key').hidden);
+  assert.ok(ui.element('spectrum-component-key').hidden);
   assert.equal(ui.element('spectrum-params').children.length, 0);
 });
 
@@ -1226,7 +1260,7 @@ test('Compton curves retain residuals and identify the deposited energy separate
     globalThis.Plotly=window.Plotly={react:async(chart,traces,layout)=>{chart.data=traces;drawn.push({id:chart.id,traces,layout});},relayout:async()=>{}};
   `);
   await ui.run('renderSpectrum()');
-  assert.equal(ui.run(`drawn[0].traces[1].name`), '康普顿谱拟合');
+  assert.deepEqual(JSON.parse(ui.run(`JSON.stringify(drawn[0].traces.find(trace => trace.name === '康普顿谱拟合').y)`)), [3,19,5]);
   assert.equal(ui.element('fitted-spectrum-label').textContent, '康普顿谱拟合');
   assert.match(ui.element('surface-caption').textContent, /γ 661\.657 keV · 康普顿边 477\.334 keV/);
   assert.equal(ui.run(`drawn.find(item=>item.id==='residual-chart').traces[0].y.length`), 3);
@@ -1559,7 +1593,7 @@ test('saved source windows remain pending despite an existing fit until that ene
 
 test('full-source view labels only configured ADC windows on the current physical channel', () => {
   const ui=controller();
-  ui.run(`state.layer='EC_L2';state.channel=1;state.ecFullSource=true;state.point={stem:'src_Na22',E:511};
+  ui.run(`state.layer='EC_L2';state.channel=1;state.point={stem:'src_Na22',E:511};spectrumViewport().mode='full';
     state.ecPeakConfig={spectra:[{energy_key:'src_Na22',lines:[
       {energy_keV:511,windows:{'0':{lo:10,hi:30},'1':{lo:100,hi:180}}},
       {energy_keV:1274.5,windows:{'1':{lo:300,hi:420}}},
@@ -1575,7 +1609,7 @@ test('full-source view labels only configured ADC windows on the current physica
 
 test('doublet labels remain separate when both lines share a joint window', () => {
   const ui=controller();
-  ui.run(`state.layer='EC_L2';state.channel=0;state.ecFullSource=true;state.point={stem:'src_Co60',E:1173.228};
+  ui.run(`state.layer='EC_L2';state.channel=0;state.point={stem:'src_Co60',E:1173.228};spectrumViewport().mode='full';
     state.ecPeakConfig={spectra:[{energy_key:'src_Co60',lines:[
       {energy_keV:1173.228,windows:{'0':{lo:5800,hi:8500}},centers:{'0':6713}},
       {energy_keV:1332.492,windows:{'0':{lo:5800,hi:8500}},centers:{'0':7695}}
@@ -1778,16 +1812,57 @@ test('EC focused rendering preserves signed data while full-source view restores
   await ui.run('renderSpectrum()');
   const focused=JSON.parse(ui.run('JSON.stringify(spectrumPlots[0])'));
   assert.deepEqual(focused.traces[0].y,[1000,-.002,.02,0]);
-  assert.deepEqual(focused.traces[2].y,[-.001,0,.001]);
+  assert.deepEqual(focused.traces.find(trace=>trace.name==='背景').y,[-.001,0,.001]);
   assert.equal(focused.layout.yaxis.type,'linear');
   assert.equal(focused.layout.yaxis.autorange,false);
   assert.ok(focused.layout.yaxis.range[1]<.04);
-  ui.run('state.ecFullSource=true;');
-  await ui.run('renderSpectrum()');
+  await ui.run('showSpectrumView("full")');
   const full=JSON.parse(ui.run('JSON.stringify(spectrumPlots[1])'));
   assert.equal(full.layout.yaxis.autorange,true);
   assert.equal(full.layout.yaxis.range,undefined);
   assert.deepEqual(full.traces[0].y,focused.traces[0].y);
+});
+
+test('TB preview draws the Gaussian and measured center, focuses its Y axis, and resets zoom without changing the fit window', async () => {
+  const ui = controller();
+  ui.run(`
+    state.layer = 'TB_L1'; state.point = {id:'file:0',stem:'file'};
+    state.spectrum = {x:[10,94,100,106,400], y:[50000,5,31,5,2], histogram_config:{bin_width:6},
+      fit:{center:100.25,fit_mode:'lin + gaus'}, curve:{x:[94,100,106], y:[6,30,6],gaussian:[4,28,4],background:[2,2,2]}};
+    $('window-lo').value = '92'; $('window-hi').value = '108';
+    let rendered;
+    Plotly = {react:async(chart,traces,layout)=>{rendered={traces,layout};}};
+    renderL1Residual=async()=>{}; renderPeakDiagnostics=()=>{}; installWindowHandles=()=>{}; bindL1Axes=()=>{}; updateSpectralModelControls=()=>{};
+  `);
+  await ui.run('renderSpectrum()');
+  let result = JSON.parse(ui.run('JSON.stringify(rendered)'));
+  assert.deepEqual(result.traces.find(trace => trace.name === '高斯峰').y, [4,28,4]);
+  assert.ok(result.layout.shapes.some(shape => shape.name === 'fit-feature' && shape.x0 === 100.25));
+  assert.ok(result.layout.yaxis.range[1] < 2);
+  await ui.run('showSpectrumView("full")');
+  result = JSON.parse(ui.run('JSON.stringify(rendered)'));
+  assert.deepEqual(result.layout.xaxis.range,[7,403]);
+  assert.equal(result.layout.yaxis.autorange,true);
+  ui.run('spectrumViewport().range=[320,403]');
+  await ui.run('showSpectrumView("focus")');
+  assert.deepEqual(JSON.parse(ui.run('JSON.stringify(rendered.layout.xaxis.range)')), [82.4,117.6]);
+  assert.deepEqual([ui.element('window-lo').value, ui.element('window-hi').value], ['92','108']);
+  ui.run('state.point={id:"different",stem:"different"}');
+  assert.equal(ui.run('spectrumViewport().mode'), 'focus');
+});
+
+test('a joint Compton response marks both edges from the active channel and fit group', () => {
+  const ui = controller();
+  ui.run(`state.layer='EC_L2';state.point={stem:'src_Co60'};state.channel=3;
+    state.ecOverview={points:[
+      {stem:'src_Co60',channel:3,fit_mode:'compton_kn',fit_group:'fit',center:600,edge_energy_keV:963},
+      {stem:'src_Co60',channel:3,fit_mode:'compton_kn',fit_group:'old',center:250},
+      {stem:'src_Co60',channel:2,fit_mode:'compton_kn',fit_group:'fit',center:500}
+    ]};`);
+  const overlay = JSON.parse(ui.run(`JSON.stringify(spectrumFeatureOverlay({fit:{fit_mode:'compton_kn',fit_group:'fit',center:710,edge_energy_keV:1118}},true))`));
+  assert.deepEqual(overlay.shapes.map(shape => shape.x0),[710,600]);
+  assert.ok(overlay.annotations.every(annotation => annotation.text.includes('康普顿边')));
+  assert.equal(ui.run('spectrumFeatureOverlay({fit:{center:100}},false).shapes.length'),0);
 });
 
 

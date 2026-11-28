@@ -127,6 +127,35 @@ def test_native_bands_preserve_gap_points_and_do_not_copy_one_fit(tmp_path, monk
     assert len(used) == 8
 
 
+@pytest.mark.parametrize("quantity", ["energy", "resolution"])
+def test_native_ec_png_uses_log_axes_and_keeps_curves_inside_observed_bands(tmp_path, monkeypatch, quantity):
+    from matplotlib.figure import Figure
+
+    energies = [15., 40., 51., 55., 1332.]
+    rows = [{"E": energy, "center": 4 * energy, "center_err": .5,
+             "resolution": 5., "resolution_err": .1} for energy in energies]
+    record = {"EC_low": [0., .25, 0.], "EC_high": [0., .25, 0.],
+              "resolution_low": [.0025, 0., 0.], "resolution_high": [.0025, 0., 0.]}
+    captured = []
+    savefig = Figure.savefig
+
+    def capture(figure, *args, **kwargs):
+        captured.extend(figure.axes)
+        return savefig(figure, *args, **kwargs)
+
+    monkeypatch.setattr(Figure, "savefig", capture)
+    path = tmp_path / "output" / f"{quantity}.png"
+    ECL3Processor("10B", tmp_path)._plot_native_model(0, rows, record, 49., 55., quantity, path)
+
+    ax, = captured
+    assert ax.get_xscale() == ax.get_yscale() == "log"
+    low, high = [line.get_xdata() for line in ax.lines if line.get_label() in ("low", "high")]
+    scale = 4 if quantity == "energy" else 1
+    np.testing.assert_allclose([low[0], low[-1], high[0], high[-1]], np.array([15, 40, 55, 1332]) * scale)
+    np.testing.assert_allclose(np.diff(np.log(high)), np.diff(np.log(high))[0])
+    assert path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
 def test_native_source_fit_publishes_actual_density_and_selection(tmp_path):
     rng = np.random.default_rng(42)
     layout = DataLayout(tmp_path, "14B")

@@ -15,6 +15,13 @@ from ...common.spectral_models import plastic_tb_enabled, tb_model_pending
 from ...common.utils import DataLayout, get_timestamp, read_json, read_parquet_metadata, write_json
 
 
+def relative_residual_percent(measured, fitted):
+    """Signed TB residual normalized to the measured gain, as in MAPE."""
+    measured = np.asarray(measured, dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where(measured > 0, 100 * (measured - fitted) / measured, np.nan)
+
+
 def _empty_tb_l2_record() -> Dict[str, float]:
     """对齐 cali_format/wiki 规范的空记录占位（11 字段全 0）。"""
     return {
@@ -389,7 +396,7 @@ class TBL2Processor:
         pred = model(x_data, *popt)
         residual = gains - pred
         rmse = float(np.sqrt(np.mean(residual ** 2)))
-        mape = float(np.mean(np.abs(residual) / np.maximum(np.abs(gains), 1e-12)) * 100.0)
+        mape = float(np.mean(np.abs(relative_residual_percent(gains, pred))))
         dof = max(len(gains) - len(popt), 1)
         chi2_red = float(best_chi2 / dof)
 
@@ -442,7 +449,8 @@ class TBL2Processor:
         residual = gains - result.best_fit
         params.update(chi2=float(result.chisqr), chi2_reduced=float(result.redchi),
                       rmse=float(np.sqrt(np.mean(residual**2))),
-                      mape_percent=float(np.mean(np.abs(residual / gains)) * 100), n_points=len(fit_data))
+                      mape_percent=float(np.mean(np.abs(relative_residual_percent(gains, result.best_fit)))),
+                      n_points=len(fit_data))
         return params
 
     def _plot_channel_fit(
@@ -467,7 +475,7 @@ class TBL2Processor:
             return fit_params["G0"] * (vov ** 2) * (-(t ** 2) + fit_params["b"] * t + fit_params["c"])
 
         pred = model(x_data)
-        residual = gains - pred
+        residual = relative_residual_percent(gains, pred)
 
         fig = plt.figure(figsize=(12.5, 5.2))
         ax3d = fig.add_subplot(1, 2, 1, projection="3d")
@@ -486,30 +494,32 @@ class TBL2Processor:
         ax3d.plot_surface(tt, bb, zz, alpha=0.48, cmap="viridis", linewidth=0, antialiased=True)
         ax3d.set_xlabel("Temperature (degC)")
         ax3d.set_ylabel("Bias (V)")
-        ax3d.set_zlabel("Gain (peak center)")
+        ax3d.set_zlabel("Measured gain (ADC)")
         rmse = fit_params.get("rmse", 0.0)
         mape = fit_params.get("mape_percent", 0.0)
         k_val = fit_params.get("k", 0.0)
         chi2r = fit_params.get("chi2_reduced", 0.0)
         ax3d.set_title(
             f"{self.payload_name} Ch{channel}\n"
-            f"k={k_val:.4f}, RMSE={rmse:.3f}, MAPE={mape:.2f}%, chi2/dof={chi2r:.2f}",
+            f"k={k_val:.4f}, RMSE={rmse:.3f} ADC, MAPE={mape:.2f}%, chi2/dof={chi2r:.2f}",
             fontsize=10,
         )
         ax3d.view_init(elev=24, azim=-58)
 
         triang = mtri.Triangulation(temps, biases)
-        vmax = np.nanpercentile(np.abs(residual), 95)
+        maximum = float(np.max(np.abs(residual)))
+        vmax = max(0.1, maximum)
         levels = np.linspace(-vmax, vmax, 41)
-        contour = ax2d.tricontourf(triang, residual, levels=levels, cmap="RdBu_r", extend="both")
-        ax2d.scatter(temps, biases, c="r", s=np.abs(residual))
+        contour = ax2d.tricontourf(triang, residual, levels=levels, cmap="RdBu_r")
+        ax2d.scatter(temps, biases, c=residual, cmap="RdBu_r", vmin=-vmax, vmax=vmax,
+                    s=14, edgecolors="#485361", linewidths=0.35)
         ax2d.set_xlabel("Temperature (degC)")
         ax2d.set_ylabel("Bias (V)")
-        ax2d.set_title(f"{self.payload_name} Ch{channel} Residuals (data - fit)", fontsize=10)
+        ax2d.set_title(f"{self.payload_name} Ch{channel} relative residuals · max |r| = {maximum:.2f}%", fontsize=10)
         ax2d.grid(True, which="both", ls="--", lw=0.5)
 
-        cbar = fig.colorbar(contour, ax=ax2d)
-        cbar.set_label("Residual")
+        cbar = fig.colorbar(contour, ax=ax2d, ticks=np.linspace(-vmax, vmax, 5), format="%.2f")
+        cbar.set_label("(Measured - fitted) / measured (%)")
 
         plt.tight_layout()
         plt.savefig(output_path, dpi=180)

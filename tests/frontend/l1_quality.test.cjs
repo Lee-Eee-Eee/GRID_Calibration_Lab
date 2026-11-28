@@ -247,8 +247,9 @@ test('a normal Plotly click loads the exact channel spectrum and saved window th
   const spectrumChart = ui.element('surface-chart');
   assert.deepEqual(plain(spectrumChart.data[0].y), [3,11,4]);
   assert.deepEqual(plain(spectrumChart.data.find(trace => trace.name === '峰 + 背景拟合').y), [2,9,3]);
-  assert.equal(spectrumChart.layout.shapes[0].x0, 34.125);
-  assert.equal(spectrumChart.layout.shapes[0].x1, 83.875);
+  const window = spectrumChart.layout.shapes.find(shape => shape.name === 'fit-window' && shape.type === 'rect');
+  assert.equal(window.x0, 34.125);
+  assert.equal(window.x1, 83.875);
 });
 
 test('the unlocated-condition button loads its own spectrum and fit window without inventing map coordinates', async () => {

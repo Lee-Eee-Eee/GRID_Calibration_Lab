@@ -416,20 +416,30 @@ class ECL3Processor:
                 "redchi": float(fit.redchi), "ndf": int(fit.nfree), "scale_covar": False}
 
     def _plot_native_model(self, channel, rows, record, low, high, quantity, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
         fig, ax = plt.subplots(figsize=(8, 5), constrained_layout=True)
         energies, centers = np.asarray([p["E"] for p in rows]), np.asarray([p["center"] for p in rows])
+        uncertainty_key = "center_err" if quantity == "energy" else "resolution_err"
+        errors = np.asarray([_number(p.get(uncertainty_key)) for p in rows])
+        errors = np.where(np.isfinite(errors) & (errors > 0), errors, 0.)
         if quantity == "energy":
-            ax.errorbar(centers, energies, xerr=[p["center_err"] for p in rows], fmt="o", markersize=3)
+            ax.errorbar(centers, energies, xerr=errors, fmt="o", markersize=3)
         else:
-            ax.errorbar(energies, [p["resolution"] for p in rows], yerr=[p["resolution_err"] for p in rows], fmt="o", markersize=3)
+            ax.errorbar(energies, [p["resolution"] for p in rows], yerr=errors, fmt="o", markersize=3)
         for band, keep in (("low", energies < low), ("high", energies >= high)):
             coef = record[f"EC_{band}" if quantity == "energy" else f"resolution_{band}"]
             if coef is None or not np.any(keep):
                 continue
-            x = np.linspace(min(centers[keep] if quantity == "energy" else energies[keep]),
-                            max(centers[keep] if quantity == "energy" else energies[keep]), 200)
-            y = np.polyval(coef, x) if quantity == "energy" else 100 * np.sqrt(np.polyval(coef, x)) / x
-            ax.plot(x, y, label=band)
+            observed = centers[keep] if quantity == "energy" else energies[keep]
+            x = np.geomspace(observed.min(), observed.max(), 200)
+            y = np.polyval(coef, x)
+            if quantity == "resolution":
+                y = 100 * np.sqrt(np.where(y > 0, y, np.nan)) / x
+            ax.plot(x, np.where(y > 0, y, np.nan), label=band)
+        ax.set_xscale("log", nonpositive="mask")
+        ax.set_yscale("log", nonpositive="mask")
+        ax.margins(0.07)
+        ax.grid(True, which="major", color="#dce4ec", linewidth=0.6)
         ax.set_xlabel("ADC" if quantity == "energy" else "Energy (keV)")
         ax.set_ylabel("Energy (keV)" if quantity == "energy" else "Resolution (%)")
         ax.set_title(f"{self.payload_name} CH{channel}")
@@ -867,7 +877,7 @@ class ECL3Processor:
         all_E = np.asarray([d["E"] for d in ch_data])
 
         if ec_result is not None and len(all_centers) > 0:
-            adc_fit = np.linspace(np.min(all_centers), np.max(all_centers), 200)
+            adc_fit = np.geomspace(np.min(all_centers), np.max(all_centers), 200)
             e_fit = ec_result.eval(x=adc_fit)
             ax.plot(adc_fit, e_fit, "r-", lw=2.0, zorder=10, label="energy fit")
             e_pred = ec_result.eval(x=all_centers)
@@ -879,7 +889,6 @@ class ECL3Processor:
         ax.set_yscale("log")
         ax.set_xlabel("ADC")
         ax.set_ylabel("Deposited energy (keV)" if any(d.get("fit_mode") == "compton_kn" for d in ch_data) else "Energy (keV)")
-        ax.set_ylim(10.0, 1500.0)
         ax.set_title(f"{self.payload_name} CH{ch} Energy Calibration  (R²={r2:.4f}, {len(ch_data)}/{len(ch_data_raw)} pts)")
         ax.legend(fontsize=8, loc="upper left")
         ax.grid(True, which="both", ls="--", lw=0.5)
@@ -930,21 +939,20 @@ class ECL3Processor:
                        label="review: included in fit")
 
         all_E = np.array([d["E"] for d in ch_data])
-        if res_low_params is not None:
-            e_low = np.linspace(all_E.min(), e_cut, 100)
-            r_low = res_fit(e_low, *res_low_params)
-            ax.plot(e_low, r_low, "r--", label=f"resolution fit < {e_cut}keV")
-        if res_high_params is not None:
-            e_high = np.linspace(e_cut, all_E.max(), 100)
-            r_high = res_fit(e_high, *res_high_params)
-            ax.plot(e_high, r_high, "g--", label=f"resolution fit > {e_cut}keV")
+        for energies, params, style, band in (
+            (all_E[all_E <= e_cut], res_low_params, "r--", f"≤ {e_cut:g}"),
+            (all_E[all_E > e_cut], res_high_params, "g--", f"> {e_cut:g}"),
+        ):
+            if params is None or not len(energies):
+                continue
+            evaluation = np.geomspace(energies.min(), energies.max(), 100)
+            ax.plot(evaluation, res_fit(evaluation, *params), style, label=f"resolution fit {band} keV")
 
         ax.axvline(e_cut, color="gray", ls="--", lw=0.5)
         ax.set_xscale("log")
         ax.set_yscale("log")
         ax.set_xlabel("Energy (keV)")
         ax.set_ylabel("Resolution (%)")
-        ax.set_ylim(0.5, 150.0)
         ax.set_title(f"{self.payload_name} CH{ch} Resolution")
         ax.legend(fontsize=8, loc="upper left")
         ax.grid(True, which="both", ls="--", lw=0.5)
