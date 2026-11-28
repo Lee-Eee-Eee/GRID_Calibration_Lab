@@ -1919,7 +1919,7 @@ test('native EC residuals use their energy band and never replace an unavailable
   await ui.run('renderEcOverview()');
   const residual=JSON.parse(ui.run('JSON.stringify(residualPlots[1].traces[0].y)'))[0];
   assert.ok(Math.abs(residual)<.1);
-  assert.ok(residual<0);
+  assert.ok(residual>0);
 });
 
 test('plastic TB diagnostics display fitted and leave-one-out maximum error independently', () => {
@@ -1945,13 +1945,13 @@ test('a corrected mixed EC calibration shares one deposited-energy chart for pho
       {id:'cs',E:477.334,center:2700.,used:true,feature:'compton_edge',gamma_energy_keV:661.657,fit_mode:'compton_kn'}];
     state.ecOverview={points,params:{EC_low:[0,.18,2],EC_high:[0,.18,2],
       calibration_model:'deposited_energy',energy_quantity:'electron_deposited_keV',correction:'gain_surface',
-      rsquared:.9941,calibration_points:points}};
+      rsquared:.9941,calibration_points:points},diagnostics:{max_abs_keV:18.67}};
     $('ec-detail-mode').value='residual';let plots=[];
     Plotly={react:async(chart,traces,layout)=>plots.push({traces,layout})};`);
   await ui.run('renderEcOverview()');
   assert.equal(ui.run('plots[0].layout.xaxis.title.text'), '校正 ADC');
   assert.equal(ui.run('plots[0].layout.yaxis.title.text'), '沉积能量 / keV');
-  assert.equal(ui.element('surface-caption').textContent, '光电峰 2 · 康普顿边 1 · R² 0.9941');
+  assert.equal(ui.element('surface-caption').textContent, '光电峰 2 · 康普顿边 1 · 最大拟合残差 18.67 keV');
   assert.deepEqual(JSON.parse(ui.run('JSON.stringify(plots[0].traces[0].y)')), [25., 59.5409, 477.334]);
   assert.equal(ui.run(`$('parameter-table').children[0].rows.some(row=>row.children[0].textContent==='calibration_points')`), false);
   ui.run(`state.ecOverview.params.correction='uncorrected';`);
@@ -1963,7 +1963,7 @@ test('a corrected mixed EC calibration shares one deposited-energy chart for pho
 test('deposited-energy calibration does not promote draft candidates into saved anchors or residuals', async () => {
   const ui = controller();
   ui.run(`state.layer='EC_L3';state.channel=3;state.run.payload='10B';
-    const fitted={id:'fitted',E:25,center:120,used:true,actual_used:true,draft_used:true,residual_percent:.5};
+    const fitted={id:'fitted',E:25,center:120,used:true,actual_used:true,draft_used:true,residual_keV:.125,predicted_energy:24.875};
     const candidate={id:'candidate',E:100,center:40,used:false,actual_used:false,draft_used:true,residual_percent:-80};
     const unvalidated={id:'unvalidated',E:110,center:60,used:true,actual_used:true,draft_used:true,residual_percent:-70};
     const excluded={id:'excluded',E:477,center:2200,used:false,actual_used:true,draft_used:false,excluded:true,residual_percent:1.};

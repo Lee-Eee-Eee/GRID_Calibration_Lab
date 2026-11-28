@@ -309,6 +309,22 @@ def validate_profile(profile: dict) -> dict:
                 plastic["xray_anchor_raw_adc"] = {f"{_number(key, 'X 射线能量', positive=True):g}":
                                                  _number(value, "X 射线参考 ADC", positive=True)
                                                  for key, value in anchors.items()}
+            if "xray_peak_guides_raw_adc" in plastic:
+                guides = plastic["xray_peak_guides_raw_adc"]
+                if not isinstance(guides, dict):
+                    raise ValueError("xray_peak_guides_raw_adc 须为能量到全能峰配置的映射")
+                checked = {}
+                for key, guide in guides.items():
+                    energy = _number(key, "X 射线能量", positive=True)
+                    if not isinstance(guide, dict) or not isinstance(guide.get("window"), list) or len(guide["window"]) != 2:
+                        raise ValueError("X 射线全能峰配置须包含 center、sigma 及两个窗口端点")
+                    center = _number(guide.get("center"), "X 射线参考 ADC", positive=True)
+                    sigma = _number(guide.get("sigma"), "X 射线参考峰宽", positive=True)
+                    lo, hi = [_number(endpoint, "X 射线窗口 ADC") for endpoint in guide["window"]]
+                    if not 0 <= lo < center < hi:
+                        raise ValueError("X 射线参考峰位须位于有效窗口内")
+                    checked[f"{energy:g}"] = {"center": center, "sigma": sigma, "window": [lo, hi]}
+                plastic["xray_peak_guides_raw_adc"] = checked
             mapping = plastic.get("source_backgrounds", {})
             if not isinstance(mapping, dict) or any(
                 not isinstance(key, str) or not re.fullmatch(r"src_(?!bkg_)[A-Za-z0-9_.-]+", key)

@@ -2192,6 +2192,17 @@ function ecPrediction(p) {
   const energy = coef[0] * p.center * p.center + coef[1] * p.center + coef[2];
   return Number.isFinite(energy) ? energy : null;
 }
+function ecResidualPercent(point) {
+  if (!Number.isFinite(point.E) || point.E <= 0) return null;
+  if (Number.isFinite(point.residual_keV)) return 100 * point.residual_keV / point.E;
+  if (Number.isFinite(point.residual_percent)) return point.residual_percent;
+  const prediction = ecPrediction(point);
+  return Number.isFinite(prediction) ? 100 * (point.E - prediction) / point.E : null;
+}
+function ecMarkerColor(point) {
+  return isExcluded(point) || isUsed(point) && (point.quality_suspect || hasQualityWarning(point)) ? chartColors.excluded
+    : pointUsage(point) === false ? chartColors.muted : chartColors.blue;
+}
 function ecPointStatus(point) {
   if (isExcluded(point)) return "人工屏蔽";
   if (point.fit_status === "model_pending" || point.unsupported_spectral_model) return "模型待定";
@@ -2215,22 +2226,23 @@ async function renderEcOverview() {
   const traces = [];
   const scale = $("ec-axis-scale").value === "linear" ? "linear" : "log";
   if (l3 && data.curve?.x?.length) traces.push({ type: "scatter", mode: "lines", x: data.curve.x, y: data.curve.y, connectgaps: false, line: { color: chartColors.fit, width: 1.8 }, name: "E = f(ADC)", hoverinfo: "skip" });
-  const x = (p) => l3 ? p.center : p.E, y = (p) => l3 ? p.E : p.center;
-  traces.push({ type: "scatter", mode: "markers", x: points.map(x), y: points.map(y), error_y: l3 ? undefined : { type: "data", array: points.map((p) => p.center_err || 0), visible: true, thickness: 1, color: "#6888b1" }, customdata: points.map((p) => p.id), text: points.map((p) => `${p.stem}<br>${ecEnergyText(p)} · ${ecPointStatus(p)}`), marker: { color: points.map((p) => isExcluded(p) ? chartColors.excluded : pointUsage(p) === false ? chartColors.muted : chartColors.blue), symbol: points.map((p) => isExcluded(p) ? "x" : "circle"), size: 8, line: { color: "#fff", width: .8 } }, name: points.some(isComptonFit) ? "标定点" : "真实能峰", hovertemplate: "%{text}<br>横坐标 %{x:.3f}<br>纵坐标 %{y:.3f}<extra></extra>" });
+  const x = (p) => l3 ? depositedCalibration && p.status === "unconfirmed" ? null : p.center : p.E;
+  const y = (p) => l3 ? p.E : p.center;
+  traces.push({ type: "scatter", mode: "markers", x: points.map(x), y: points.map(y), error_y: l3 ? undefined : { type: "data", array: points.map((p) => p.center_err || 0), visible: true, thickness: 1, color: "#6888b1" }, customdata: points.map((p) => p.id), text: points.map((p) => `${p.stem}<br>${ecEnergyText(p)} · ${ecPointStatus(p)}`), marker: { color: points.map(ecMarkerColor), symbol: points.map((p) => isExcluded(p) ? "x" : "circle"), size: 8, line: { color: "#fff", width: .8 } }, name: points.some(isComptonFit) ? "标定点" : "真实能峰", hovertemplate: "%{text}<br>横坐标 %{x:.3f}<br>纵坐标 %{y:.3f}<extra></extra>" });
   if (state.point && points.some((p) => p.id === state.point.id)) traces.push({ type: "scatter", mode: "markers", x: [x(state.point)], y: [y(state.point)], customdata: [state.point.id], marker: { size: 13, color: "rgba(0,0,0,0)", line: { color: chartColors.fit, width: 2 } }, hoverinfo: "skip", name: "当前选中" });
   await Plotly.react(plotTarget($("surface-chart")), traces, basicPlotLayout(l3 ? "校正峰位 / ADC" : "已知能量 / keV", l3 ? "能量 / keV" : "校正峰位 / ADC", { uirevision: `${state.run.id}-${state.layer}-${state.channel}-${scale}`, xaxis: { ...axisStyle, type: scale, dtick: scale === "log" ? "D2" : undefined, title: { text: adcAxis, standoff: 7 }, exponentformat: "power" }, yaxis: { ...axisStyle, type: scale, dtick: scale === "log" ? "D2" : undefined, title: { text: energyAxis, standoff: 7 }, exponentformat: "power" } }), plotConfig); if (context !== plotContext()) return; bindEcClicks($("surface-chart"));
   if (context !== plotContext()) return;
   const showResidual = l3 && $("ec-detail-mode").value === "residual";
   const detailPoints = depositedECFit() ? points.filter(isUsed) : points;
-  const secondary = [{ type: "scatter", mode: "markers", x: detailPoints.map((p) => p.E), y: detailPoints.map((p) => showResidual ? p.residual_percent ?? (ecPrediction(p) === null ? null : 100 * (ecPrediction(p) - p.E) / p.E) : p.resolution), customdata: detailPoints.map((p) => p.id), text: detailPoints.map((p) => `${p.stem} · ${ecEnergyText(p)}<br>${ecPointStatus(p)}`), marker: { color: detailPoints.map((p) => isExcluded(p) ? chartColors.excluded : pointUsage(p) === false ? chartColors.muted : chartColors.blue), symbol: detailPoints.map((p) => isExcluded(p) ? "x" : "circle"), size: 7 }, hovertemplate: "%{text}<br>%{y:.4f}%<extra></extra>" }];
+  const secondary = [{ type: "scatter", mode: "markers", x: detailPoints.map((p) => p.E), y: detailPoints.map((p) => showResidual ? ecResidualPercent(p) : p.resolution), customdata: detailPoints.map((p) => p.id), text: detailPoints.map((p) => `${p.stem} · ${ecEnergyText(p)}<br>${ecPointStatus(p)}`), marker: { color: detailPoints.map(ecMarkerColor), symbol: detailPoints.map((p) => isExcluded(p) ? "x" : "circle"), size: 7 }, hovertemplate: showResidual ? "%{text}<br>参考 − 预测：%{y:.4f}%<extra></extra>" : "%{text}<br>%{y:.4f}%<extra></extra>" }];
   if (!showResidual && data.resolution_curve?.x?.length) secondary.unshift({ type: "scatter", mode: "lines", x: data.resolution_curve.x, y: data.resolution_curve.y, line: { color: chartColors.fit, width: 1.6 }, hoverinfo: "skip" });
-  await Plotly.react(plotTarget($("residual-chart")), secondary, basicPlotLayout("能量 / keV", showResidual ? "能量残差 / %" : "分辨率 / %", { margin: { l: 65, r: 25, t: 10, b: 42 }, uirevision: `${state.run.id}-${state.layer}-${state.channel}-${scale}-${showResidual}`, xaxis: { ...axisStyle, type: scale, dtick: scale === "log" ? "D2" : undefined, title: { text: energyAxis, standoff: 7 }, exponentformat: "power" }, yaxis: { ...axisStyle, type: "linear", title: { text: showResidual ? "能量残差 / %" : "分辨率 / %" }, zeroline: true, zerolinecolor: "#9daab6" } }), plotConfig); if (context !== plotContext()) return; bindEcClicks($("residual-chart"));
+  await Plotly.react(plotTarget($("residual-chart")), secondary, basicPlotLayout("能量 / keV", showResidual ? "能量残差 / %" : "分辨率 / %", { margin: { l: 65, r: 25, t: 30, b: 42 }, uirevision: `${state.run.id}-${state.layer}-${state.channel}-${scale}-${showResidual}`, xaxis: { ...axisStyle, type: scale, dtick: scale === "log" ? "D2" : undefined, title: { text: energyAxis, standoff: 7 }, exponentformat: "power" }, yaxis: { ...axisStyle, type: "linear", title: { text: showResidual ? "能量残差 / %" : "分辨率 / %" }, zeroline: true, zerolinecolor: "#9daab6" } }), plotConfig); if (context !== plotContext()) return; bindEcClicks($("residual-chart"));
   if (context !== plotContext()) return;
   const calibrationPoints = data.params?.calibration_points || points.filter(isUsed);
   const edges = calibrationPoints.filter(point => point.feature === "compton_edge" || isComptonFit(point)
     || point.gamma_energy_keV != null && point.feature !== "photopeak").length;
   $("surface-caption").textContent = depositedCalibration
-    ? `光电峰 ${calibrationPoints.length - edges} · 康普顿边 ${edges} · R² ${number(data.params.rsquared, 4)}${uncorrected ? " · 未作温偏校正" : ""}${Array.isArray(data.params.source_holdout) ? " · 复核中" : ""}` : "";
+    ? `光电峰 ${calibrationPoints.length - edges} · 康普顿边 ${edges} · 最大拟合残差 ${number(data.diagnostics?.max_abs_keV, 2)} keV${uncorrected ? " · 未作温偏校正" : ""}` : "";
   $("point-count").textContent = `${points.filter(isUsed).length} / ${points.length} 参与 ${canonicalNavigation() ? "L2" : "L3"}`;
   $("residual-metric").textContent = "";
   renderEcParams();

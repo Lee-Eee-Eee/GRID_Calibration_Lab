@@ -20,6 +20,7 @@ from scipy.special import ndtr
 ELECTRON_REST_ENERGY_KEV = 510.99895
 MODEL = "klein_nishina_gaussian"
 FWHM_PER_SIGMA = 2 * np.sqrt(2 * np.log(2))
+MAX_COMPANION_GAIN_SHIFT = 0.08
 
 
 def compton_edge_energy(gamma_energy_keV: float) -> float:
@@ -67,17 +68,21 @@ def evaluate_compton(x, model_parameters: dict, *, components: bool = False):
 
     Amplitudes integrate over ADC. If input is counts/bin, they therefore carry
     the bin width. Density input is supported without another implicit rebinning.
-    The ADC zero is fixed. Companion lines share gain, with σ proportional to
-    square root of their endpoint energy across lines.
+    Older fits infer companion positions from the reference gain. New doublets
+    can store two measured endpoints while sharing a resolution scale.
     """
     x = np.asarray(x, dtype=float)
     params = model_parameters
     reference = compton_edge_energy(params["source_energy_keV"])
     continuum = np.zeros_like(x)
-    for gamma, amplitude in zip(params["gamma_energies_keV"], params["amplitudes"], strict=True):
-        energy_ratio = compton_edge_energy(gamma) / reference
+    gammas = params["gamma_energies_keV"]
+    ratios = [compton_edge_energy(gamma) / reference for gamma in gammas]
+    edges = params.get("edge_ADCs")
+    if edges is None:
+        edges = [params["edge_ADC"] * ratio for ratio in ratios]
+    for gamma, amplitude, edge, energy_ratio in zip(gammas, params["amplitudes"], edges, ratios, strict=True):
         continuum += amplitude * _component(
-            x, params["edge_ADC"] * energy_ratio,
+            x, edge,
             params["sigma_ADC"] * np.sqrt(energy_ratio), gamma,
             params.get("integration_bin_width_ADC", 0.),
         )
@@ -130,6 +135,7 @@ def _edge_seeds(x, y, errors, expected):
 def fit_compton_edge(
     x, y, errors=None, *, gamma_energy_keV=661.657, window=None,
     expected_center=None, companion_energies_keV=None,
+    independent_endpoints=False,
 ):
     """Fit a local edge in raw or background-subtracted histogram ordinates.
 
@@ -152,6 +158,11 @@ def fit_compton_edge(
     for energy in gammas:
         compton_edge_energy(energy)
     energy_ratios = np.array([compton_edge_energy(energy) / edge_energy for energy in gammas])
+    fit_companion = bool(independent_endpoints and len(gammas) == 2)
+    if fit_companion:
+        ratio = energy_ratios[1]
+        # Preserve the ordering of the recoil energies over the entire search.
+        shift_limit = min(MAX_COMPANION_GAIN_SHIFT, abs(1 / ratio - 1) / 2)
     width = float(np.median(np.diff(x)))
     if not np.allclose(np.diff(x), width, rtol=1e-5, atol=1e-8):
         raise ValueError("Compton fitting requires equally spaced histogram bins")
@@ -180,37 +191,61 @@ def fit_compton_edge(
         xf, yf, ef = x[mask], y[mask], uncertainty[mask]
         if len(xf) < 12:
             continue
-        height = max(float(np.ptp(yf)), float(np.max(np.abs(yf))), 1.)
+        scale_floor = np.finfo(float).eps if fit_companion else 1.
+        height = max(float(np.ptp(yf)), float(np.max(np.abs(yf))), scale_floor)
         span, origin = hi - lo, (hi + lo) / 2
-        amplitude = max(height * seed, 1.)
+        amplitude = max(height * seed, scale_floor)
         minimum_sigma = max(.8 * width, .003 * seed)
         maximum_sigma = .4 * span
         edge_lo, edge_hi = lo + width, hi - width
+        if fit_companion:
+            edge_lo = max(edge_lo, edge_lo / (ratio * (1 - shift_limit)))
+            edge_hi = min(edge_hi, edge_hi / (ratio * (1 + shift_limit)))
+        if edge_lo >= edge_hi:
+            continue
         if minimum_sigma >= maximum_sigma:
             continue
 
         def parameters(values, origin=origin, span=span):
-            return {"model": MODEL, "source_energy_keV": source_energy,
+            background_index = 2 + len(gammas)
+            params = {"model": MODEL, "source_energy_keV": source_energy,
                     "gamma_energies_keV": gammas, "edge_ADC": float(values[0]),
                     "sigma_ADC": float(values[1]), "amplitudes": values[2:2 + len(gammas)].tolist(),
-                    "background_intercept": float(values[-2]), "background_slope": float(values[-1]),
+                    "background_intercept": float(values[background_index]),
+                    "background_slope": float(values[background_index + 1]),
                     "background_origin_ADC": origin, "background_scale_ADC": span, "adc_zero": 0.,
                     "integration_bin_width_ADC": width}
+            if fit_companion:
+                params["edge_ADCs"] = [float(values[0]), float(values[0] * ratio * (1 + values[-1]))]
+            return params
 
         initial = [np.clip(seed, edge_lo + .01 * width, edge_hi - .01 * width),
                    np.clip(.07 * seed, minimum_sigma * 1.01, maximum_sigma * .99)]
         initial += [amplitude / len(gammas)] * len(gammas) + [float(np.median(yf[-max(3, len(yf)//8):])), 0.]
         lower = [edge_lo, minimum_sigma] + [0.] * len(gammas) + [-5 * height, -10 * height]
         upper = [edge_hi, maximum_sigma] + [amplitude * 100] * len(gammas) + [5 * height, 10 * height]
-        result = least_squares(
-            lambda values, xf=xf, yf=yf, ef=ef, parameters=parameters: (
-                evaluate_compton(xf, parameters(values)) - yf
-            ) / ef,
-            np.clip(initial, np.array(lower) + 1e-10, np.array(upper) - 1e-10),
-            bounds=(lower, upper), x_scale="jac", max_nfev=300,
-        )
-        if not result.success or not np.isfinite(result.x).all():
+        starts = [initial]
+        if fit_companion:
+            lower.append(-shift_limit)
+            upper.append(shift_limit)
+            initial.append(0.)
+            starts.extend([[initial[0] * factor, *initial[1:]] for factor in (.93, 1.07)])
+
+        def residual(values):
+            return (evaluate_compton(xf, parameters(values)) - yf) / ef
+
+        fits = []
+        margin = (np.asarray(upper) - lower) * 1e-8
+        for start in starts:
+            result = least_squares(
+                residual, np.clip(start, lower + margin, upper - margin),
+                bounds=(lower, upper), x_scale="jac", max_nfev=300,
+            )
+            if result.success and np.isfinite(result.x).all():
+                fits.append(result)
+        if not fits:
             continue
+        result = min(fits, key=lambda fit: fit.cost)
         best, continuum, background = evaluate_compton(xf, parameters(result.x), components=True)
         residual = yf - best
         chi2, ndf = float(np.sum((residual / ef)**2)), len(xf) - len(result.x)
@@ -219,6 +254,14 @@ def fit_compton_edge(
         evidence = float(np.sum(((yf-null)/ef)**2) - chi2 - (len(result.x)-2) * np.log(len(xf)))
         attempts.append((evidence, result, parameters(result.x), xf, yf, ef,
                          best, continuum, background, residual, chi2, ndf, lo, hi))
+    if not attempts and fit_companion:
+        fit = fit_compton_edge(
+            x, y, uncertainty, gamma_energy_keV=source_energy, window=window,
+            expected_center=expected_center, companion_energies_keV=gammas[1:],
+        )
+        fit["fit_quality"]["warnings"].append("Window does not support both endpoints with independent gains")
+        fit["fit_quality"].update(accepted=False, status="suspect")
+        return fit
     if not attempts:
         raise ValueError("Compton fit could not converge in a window containing at least 12 bins")
     (evidence, result, params, xf, yf, ef, best, continuum, background,
@@ -236,6 +279,12 @@ def fit_compton_edge(
     r_squared = 1 - float(np.sum(residual**2)) / total_variation if total_variation else 0.
     names = ["edge_ADC", "sigma_ADC"] + [f"amplitude_{energy:g}" for energy in gammas]
     names += ["background_intercept", "background_slope"]
+    edge_jacobian = np.zeros((len(gammas), len(names) + int(fit_companion)))
+    edge_jacobian[:, 0] = energy_ratios
+    if fit_companion:
+        names.append("companion_gain_shift")
+        edge_jacobian[1, 0] *= 1 + result.x[-1]
+        edge_jacobian[1, -1] = result.x[0] * ratio
     hits = [names[index] for index, active in enumerate(result.active_mask) if active]
     warnings = []
     if evidence < 10:
@@ -246,8 +295,9 @@ def fit_compton_edge(
         warnings.append("Compton spectral fit R² < 0.9")
     if chi2 / max(ndf, 1) > 3:
         warnings.append("Compton residuals exceed counting uncertainty (reduced χ² > 3)")
-    if params["amplitudes"][0] < 3 * stderr[2]:
-        warnings.append("Selected gamma line contributes less than 3σ to the fitted continuum")
+    for gamma, amplitude, error in zip(gammas, params["amplitudes"], stderr[2:2 + len(gammas)], strict=True):
+        if amplitude < 3 * error:
+            warnings.append(f"Gamma line {gamma:g} keV contributes less than 3σ to the fitted continuum")
     return {
         "center": params["edge_ADC"], "center_err": float(stderr[0]),
         "sigma": params["sigma_ADC"], "sigma_err": float(stderr[1]),
@@ -258,6 +308,8 @@ def fit_compton_edge(
         "edge_energy_keV": edge_energy, "source_energy_keV": source_energy,
         "model_parameters": params, "parameter_names": names,
         "parameter_covariance": covariance.tolist(), "center_sigma_covariance": float(covariance[0, 1]),
+        "edge_covariance_ADC2": (edge_jacobian @ covariance @ edge_jacobian.T).tolist(),
+        "edge_sigma_covariance_ADC2": (edge_jacobian @ covariance[:, 1]).tolist(),
         "x_fit": xf, "best_fit": best, "continuum_fit": continuum,
         "background_fit": background, "residual": residual,
         "fit_quality": {"accepted": not warnings, "status": "suspect" if warnings else "accepted",

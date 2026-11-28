@@ -164,10 +164,11 @@ class ECInspector:
                     continue
                 if (ch == 3 and response.get("plastic_tb_correction") == "gain_surface"
                         and record.get("fit_mode") != "compton_kn" and not record.get("deposition_anchor")):
-                    record = {**record, **dict.fromkeys(("center", "center_err", "sigma", "sigma_err",
-                              "lo", "hi", "amplitude", "amplitude_err", "resolution", "resolution_err")),
-                              "fit_status": "not_fitted", "fit_performed": False, "status": "unconfirmed",
-                              "reason": "no_confirmed_full_energy_peak"}
+                    record = {**record, "status": "unconfirmed", "reason": "no_confirmed_full_energy_peak"}
+                    if (record.get("peak_detection") or {}).get("algorithm") != "reviewed_xray_guide":
+                        record.update(dict.fromkeys(("center", "center_err", "sigma", "sigma_err", "lo", "hi",
+                                                    "amplitude", "amplitude_err", "resolution", "resolution_err")),
+                                      fit_status="not_fitted", fit_performed=False)
                 try:
                     energy = float(record.get("E", 0))
                 except (TypeError, ValueError):
@@ -236,14 +237,16 @@ class ECInspector:
         manifest = read_json(manifests[-1]) if manifests else {}
         excluded = set(manifest.get("excluded_points", []))
         available = [row for row in rows if row["quality_pass"] and row["id"] not in excluded]
-        kept = ECL3Processor._filter_monotonic(available)
+        if plastic_model or deposited_model:
+            saved_points = {point["point_id"]: point for point in params.get("calibration_points", [])}
+            kept = ECL3Processor._filter_monotonic([row for row in available if row["id"] in saved_points])
+        else:
+            saved_points = {}
+            kept = ECL3Processor._filter_monotonic(available)
         if native_model:
             kept = [row for row in kept if
                     (row["E"] < split and (params or {}).get("EC_low")) or
                     (row["E"] >= split_high and (params or {}).get("EC_high"))]
-        elif plastic_model or deposited_model:
-            modeled = {point["point_id"] for point in params["calibration_points"]}
-            kept = [row for row in kept if row["id"] in modeled]
         kept_ids = {row["id"] for row in kept}
         coefficients = (params or {}).get("EC_high" if plastic_model else "EC_low")
         for row in rows:
@@ -265,6 +268,12 @@ class ECInspector:
             row["residual_keV"] = (
                 row["E"] - row["predicted_energy"] if row["predicted_energy"] is not None else None
             )
+            if row["used"] and (saved := saved_points.get(row["id"])) is not None:
+                row["E"] = saved.get("energy_keV", row["E"])
+                row["center"] = saved.get("center_ADC", row["center"])
+                if saved.get("residual_keV") is not None:
+                    row["residual_keV"] = saved["residual_keV"]
+                    row["predicted_energy"] = row["E"] - row["residual_keV"]
         curve = {"x": [], "y": []}
         resolution_curve = {"x": [], "y": []}
         numeric = kept if plastic_model or deposited_model else [row for row in rows if row["quality_pass"]]
@@ -297,7 +306,9 @@ class ECInspector:
                 curve = {"x": adc, "y": np.polyval(coefficients, adc)}
         if numeric and deposited_model:
             for band, is_low in (("low", True), ("high", False)):
-                support = [row["E"] for row in kept if (row["E"] <= split) == is_low]
+                support = params.get("resolution_support_keV", {}).get(band)
+                if support is None:
+                    support = [row["E"] for row in kept if (row["E"] <= split) == is_low]
                 coeff = params.get(f"resolution_{band}")
                 if len(set(support)) < 2 or not coeff:
                     continue
@@ -306,7 +317,7 @@ class ECInspector:
                     resolution_curve["x"].append(None)
                     resolution_curve["y"].append(None)
                 resolution_curve["x"].extend(energy.tolist())
-                resolution_curve["y"].extend(res_fit(energy, *coeff).tolist())
+                resolution_curve["y"].extend(res_fit(energy, *coeff, physical=True).tolist())
         elif numeric and params and not plastic_model:
             energies = np.geomspace(
                 max(min(row["E"] for row in numeric), 0.01), max(row["E"] for row in numeric), 250
@@ -333,6 +344,7 @@ class ECInspector:
                     "n_used": len(kept_ids),
                     "n_excluded": sum(row["excluded"] for row in rows),
                     "rmse_keV": np.sqrt(np.mean(np.square(residuals))) if residuals else None,
+                    "max_abs_keV": max(map(abs, residuals)) if residuals else None,
                 },
                 "model_direction": f"Electron deposited energy from {'uncorrected' if params.get('correction') == 'uncorrected' else 'TB-corrected'} ADC; high-energy linear fit"
                                    if plastic_model else "E(ADC); separate low/high ODR fits" if native_model else

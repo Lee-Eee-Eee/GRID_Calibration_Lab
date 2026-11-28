@@ -21,9 +21,10 @@ MAX_CENTER_RELERR = 0.15
 MAX_RESOLUTION = 50.0
 
 
-def res_fit(E, a, b, c):
+def res_fit(E, a, b, c, *, physical=False):
     """Resolution model: R(E) = sqrt(a*E + b*E^2 + c) / E"""
-    return np.sqrt(np.abs(a * E + b * E**2 + c)) / E
+    variance = a * E + b * E**2 + c
+    return np.sqrt(np.where(variance >= 0, variance, np.nan) if physical else np.abs(variance)) / E
 
 
 def _empty_channel_result(channel: int) -> Dict[str, Any]:
@@ -107,6 +108,11 @@ class ECL3Processor:
             previous, previous_meta, previous_source = self._previous_models() if cfg.get("fit_channels") is not None else ({}, {}, None)
             reused = {ch: row for ch, row in previous.items() if ch not in requested
                       and not unsupported_spectral_model(self.response_payload, ch, self.response_config)}
+            if reused and crystal_odr:
+                results["energy_split"] = float(previous_meta.get("energy_split") or 49.)
+                results["energy_split_high"] = float(previous_meta.get("energy_split_high") or 55.)
+                results["band_fits"] = {str(ch): copy.deepcopy((previous_meta.get("band_fits") or {}).get(str(ch), {}))
+                                        for ch in reused}
             recomputed = {ch for ch in range(4) if ch not in reused
                           and not unsupported_spectral_model(self.response_payload, ch, self.response_config)}
             if self.analysis_contract and recomputed:
@@ -145,6 +151,10 @@ class ECL3Processor:
                     results["errors"].append(f"Channel {ch}: no finite usable L2 parameters")
                     continue
 
+                deposited = (not self.analysis_contract and ch == 3
+                             and self.response_config.get("plastic_tb_correction") == "gain_surface")
+                if deposited:
+                    ch_data = [row for row in ch_data if self._deposited_anchor(row)]
                 ch_data = self._filter_monotonic(ch_data)
                 for row in ch_data:
                     if row.get("quality_warnings"):
@@ -164,14 +174,13 @@ class ECL3Processor:
                         self._fit_crystal_odr(ch, ch_data, ts, results)
                     elif ch == 3 and self.response_config.get("plastic_tb_correction") == "uncorrected":
                         self._fit_plastic_high(ch, ch_data, ch_data_raw, ts, results)
-                    elif ch == 3 and self.response_config.get("plastic_tb_correction") == "gain_surface":
-                        anchors = [row for row in ch_data if row.get("fit_mode") == "compton_kn"
-                                   or row.get("deposition_anchor") is True]
-                        if not any(row.get("deposition_anchor") for row in anchors):
+                    elif deposited:
+                        if not any(row.get("deposition_anchor") for row in ch_data):
                             raise ValueError("CH3 needs an independently identified low-energy photopeak to fit the full EC range")
-                        if not any(row.get("fit_mode") == "compton_kn" for row in anchors):
+                        if not any(row.get("fit_mode") == "compton_kn" for row in ch_data):
                             raise ValueError("CH3 needs a high-energy Compton edge to fit the full EC range")
-                        self._fit_channel(ch, anchors, ch_data_raw, ts, e_cut, results)
+                        spectrum_rows = [row for row in active if row["channel"] == ch]
+                        self._fit_channel(ch, ch_data, spectrum_rows, ts, e_cut, results)
                     else:
                         self._fit_channel(ch, ch_data, ch_data_raw, ts, e_cut, results)
                     results["channels_updated"].append(ch)
@@ -496,7 +505,6 @@ class ECL3Processor:
         if edge_groups:
             center_errs *= np.sqrt([edge_groups.get(row["file"], 1) for row in ch_data])
         resolution_errs = self._effective_errors(ch_data, "resolution_err", results)
-        sources = [d["source"] for d in ch_data]
 
         if len(ch_data) >= 3:
             all_ec_result, ch_result["EC_low"], ch_result["EC_low_err"] = self._fit_monotone_energy(
@@ -511,26 +519,21 @@ class ECL3Processor:
 
         resolutions = np.array([d["resolution"] for d in ch_data], dtype=float)
 
-        res_low_data = [(e, r, re_) for e, r, re_, s in zip(energies, resolutions, resolution_errs, sources) if e <= e_cut]
-        res_high_data = [(e, r, re_) for e, r, re_, s in zip(energies, resolutions, resolution_errs, sources) if e > e_cut]
-
-        if len(res_low_data) >= 3:
-            res_low_result = self._fit_resolution_weighted(
-                [d[0] for d in res_low_data], [d[1] for d in res_low_data], [d[2] for d in res_low_data],
+        low = np.asarray([row.get("fit_mode") != "compton_kn" for row in ch_data]) if edge_groups else energies <= e_cut
+        if edge_groups:
+            ch_result["resolution_support_keV"] = {}
+            ch_result["resolution_observable"] = {"low": "photopeak_fwhm", "high": "compton_edge_broadening"}
+        for band, selection in (("low", low), ("high", ~low)):
+            selected = energies[selection]
+            if len(np.unique(selected)) < 3:
+                continue
+            resolution_fit = self._fit_resolution_weighted(
+                selected, resolutions[selection], resolution_errs[selection], physical=bool(edge_groups),
             )
-            ch_result["resolution_low"] = [res_low_result.params["a"].value, res_low_result.params["b"].value, res_low_result.params["c"].value]
-            ch_result["resolution_low_err"] = [res_low_result.params["a"].stderr or 0.0, res_low_result.params["b"].stderr or 0.0, res_low_result.params["c"].stderr or 0.0]
-        else:
-            ch_result["resolution_low"] = None
-
-        if len(res_high_data) >= 3:
-            res_high_result = self._fit_resolution_weighted(
-                [d[0] for d in res_high_data], [d[1] for d in res_high_data], [d[2] for d in res_high_data],
-            )
-            ch_result["resolution_high"] = [res_high_result.params["a"].value, res_high_result.params["b"].value, res_high_result.params["c"].value]
-            ch_result["resolution_high_err"] = [res_high_result.params["a"].stderr or 0.0, res_high_result.params["b"].stderr or 0.0, res_high_result.params["c"].stderr or 0.0]
-        else:
-            ch_result["resolution_high"] = None
+            ch_result[f"resolution_{band}"] = [resolution_fit.params[name].value for name in "abc"]
+            ch_result[f"resolution_{band}_err"] = [resolution_fit.params[name].stderr or 0. for name in "abc"]
+            if edge_groups:
+                ch_result["resolution_support_keV"][band] = [float(selected.min()), float(selected.max())]
 
         if all_ec_result is not None:
             predicted = np.polyval(ch_result["EC_low"], centers)
@@ -560,7 +563,7 @@ class ECL3Processor:
         self._plot_resolution_fit(
             ch, ch_data,
             ch_result.get("resolution_low"), ch_result.get("resolution_high"),
-            e_cut, res_fig_path,
+            e_cut, res_fig_path, ch_result.get("resolution_support_keV"),
         )
         results["output_figures"].append(res_fig_path.name)
 
@@ -730,6 +733,10 @@ class ECL3Processor:
         return retained
 
     @staticmethod
+    def _deposited_anchor(row: dict[str, Any]) -> bool:
+        return row.get("deposition_anchor") is True or row.get("fit_mode") == "compton_kn"
+
+    @staticmethod
     def _filter_monotonic(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         if len(rows) < 2:
             return rows
@@ -803,10 +810,13 @@ class ECL3Processor:
         return mod.fit(y_arr, params, x=x_arr, weights=1.0 / w_arr)
 
     def _fit_resolution_weighted(
-        self, energies: list, resolutions: list, res_errs: list,
+        self, energies: list, resolutions: list, res_errs: list, *, physical=False,
     ) -> lmfit.model.ModelResult:
         """Weighted resolution fit: R(E) = sqrt(a*E + b*E^2 + c) / E"""
-        mod = lmfit.Model(res_fit)
+        def resolution(E, a, b, c):
+            return res_fit(E, a, b, c, physical=physical)
+
+        mod = lmfit.Model(resolution)
         E = np.array(energies, dtype=float)
         R = np.array(resolutions, dtype=float)
         W = np.array(res_errs, dtype=float)
@@ -820,6 +830,12 @@ class ECL3Processor:
         E_var = np.var(E)
         a0 = R_var * E_var * 1e-4 if E_var > 0 else 1.0
         params = mod.make_params(a=a0, b=0.0, c=max(a0 * np.mean(E), 1.0))
+        if physical:
+            # Photon statistics, proportional broadening and electronic noise
+            # add non-negative contributions to the variance.
+            for param in params.values():
+                param.set(min=0.)
+            params["b"].set(value=float(np.mean(R)**2) / 3.)
         return mod.fit(R, params, E=E, weights=1.0 / W)
 
     # ------------------------------------------------------------------ #
@@ -837,40 +853,47 @@ class ECL3Processor:
     ) -> None:
         fig_path.parent.mkdir(parents=True, exist_ok=True)
         from matplotlib import gridspec
-        gs = gridspec.GridSpec(2, 1, wspace=0.5, hspace=0.2, height_ratios=[4, 1])
+        deposited = any(row.get("fit_mode") == "compton_kn" for row in ch_data)
+        gs = gridspec.GridSpec(2, 1, hspace=0.36 if deposited else 0.2, height_ratios=[4, 1.4])
         fig = plt.figure(figsize=(12, 8))
         ax = fig.add_subplot(gs[0])
 
-        unavailable = [d for d in ch_data_raw if d not in ch_data]
+        unused = [row for row in ch_data_raw if row not in ch_data]
+        unavailable = [row for row in unused if self._deposited_anchor(row) and self.usable_record(row)] if deposited else unused
         if unavailable:
             ax.scatter(
                 [d["center"] for d in unavailable], [d["E"] for d in unavailable],
-                marker="x", c="lightgray", s=20, zorder=0, label="missing fit inputs",
+                marker="x", c="#9a6700" if deposited else "lightgray", s=30, zorder=2,
+                label="Excluded anchor" if deposited else "missing fit inputs",
             )
 
-        x_pts = [d for d in ch_data if d["source"] == "x"]
-        src_pts = [d for d in ch_data if d["source"] == "src"]
+        if deposited:
+            x_pts = [d for d in ch_data if d.get("fit_mode") != "compton_kn"]
+            src_pts = [d for d in ch_data if d.get("fit_mode") == "compton_kn"]
+        else:
+            x_pts = [d for d in ch_data if d["source"] == "x"]
+            src_pts = [d for d in ch_data if d["source"] == "src"]
 
         if x_pts:
             ax.errorbar(
                 [d["center"] for d in x_pts], [d["E"] for d in x_pts],
                 xerr=[value if np.isfinite(value := _number(d.get("center_err"))) and value > 0 else 0 for d in x_pts],
                 fmt="s", mfc="white", ms=6, elinewidth=1, capsize=3,
-                barsabove=True, zorder=1, label=f"x CH{ch}",
+                barsabove=True, zorder=1, label="Photopeak" if deposited else f"x CH{ch}",
             )
         if src_pts:
             ax.errorbar(
                 [d["center"] for d in src_pts], [d["E"] for d in src_pts],
                 xerr=[value if np.isfinite(value := _number(d.get("center_err"))) and value > 0 else 0 for d in src_pts],
                 fmt="^", mfc="white", ms=6, elinewidth=1, capsize=3,
-                barsabove=True, zorder=0, label=f"source CH{ch}",
+                barsabove=True, zorder=1, label="Source Compton edge" if deposited else f"source CH{ch}",
             )
 
         suspect = [point for point in ch_data if point.get("quality_suspect")]
         if suspect:
             ax.scatter([point["center"] for point in suspect], [point["E"] for point in suspect],
                        marker="o", facecolors="none", edgecolors="#a87824", s=90, zorder=4,
-                       label="review: included in fit")
+                       label="Quality warning")
 
         r2 = 0.0
         all_centers = np.asarray([d["center"] for d in ch_data])
@@ -879,7 +902,7 @@ class ECL3Processor:
         if ec_result is not None and len(all_centers) > 0:
             adc_fit = np.geomspace(np.min(all_centers), np.max(all_centers), 200)
             e_fit = ec_result.eval(x=adc_fit)
-            ax.plot(adc_fit, e_fit, "r-", lw=2.0, zorder=10, label="energy fit")
+            ax.plot(adc_fit, e_fit, color="#b54b37" if deposited else "red", lw=1.6, label="Energy fit")
             e_pred = ec_result.eval(x=all_centers)
             ss_res = np.sum((all_E - e_pred) ** 2)
             ss_tot = np.sum((all_E - np.mean(all_E)) ** 2)
@@ -888,14 +911,23 @@ class ECL3Processor:
         ax.set_xscale("log")
         ax.set_yscale("log")
         ax.set_xlabel("ADC")
-        ax.set_ylabel("Deposited energy (keV)" if any(d.get("fit_mode") == "compton_kn" for d in ch_data) else "Energy (keV)")
-        ax.set_title(f"{self.payload_name} CH{ch} Energy Calibration  (R²={r2:.4f}, {len(ch_data)}/{len(ch_data_raw)} pts)")
+        ax.set_ylabel("Deposited energy (keV)" if deposited else "Energy (keV)")
+        count = f"{len(ch_data)} anchors" if deposited else f"R²={r2:.4f}, {len(ch_data)}/{len(ch_data_raw)} pts"
+        ax.set_title(f"{self.payload_name} CH{ch} Energy Calibration · {count}")
         ax.legend(fontsize=8, loc="upper left")
         ax.grid(True, which="both", ls="--", lw=0.5)
 
         ax_res = fig.add_subplot(gs[1])
-        ax_res.axis("off")
-        fig.subplots_adjust(left=0.12, right=0.97, bottom=0.06, top=0.93)
+        if deposited and ec_result is not None and len(all_centers):
+            residual = all_E - e_pred
+            ax_res.axhline(0, color="#8995a1", lw=0.8)
+            ax_res.scatter(all_E, residual, c="#2457a7", s=20, zorder=2, label="Fitted anchor")
+            ax_res.set(xscale="log", xlabel="Reference deposited energy (keV)", ylabel="Reference − fit (keV)")
+            ax_res.set_title(f"Fitted anchors · max |residual| {max(abs(residual)):.2f} keV", loc="left", fontsize=10)
+            ax_res.grid(True, which="major", color="#dfe5eb", lw=0.6)
+        else:
+            ax_res.axis("off")
+        fig.subplots_adjust(left=0.12, right=0.97, bottom=0.09 if deposited else 0.06, top=0.93)
         plt.savefig(fig_path, dpi=150)
         plt.close(fig)
 
@@ -907,6 +939,7 @@ class ECL3Processor:
         res_high_params: Optional[list],
         e_cut: float,
         fig_path: Path,
+        support: Optional[dict] = None,
     ) -> None:
         fig_path.parent.mkdir(parents=True, exist_ok=True)
         from matplotlib import gridspec
@@ -914,22 +947,26 @@ class ECL3Processor:
         fig = plt.figure(figsize=(12, 8))
         ax = fig.add_subplot(gs[0])
 
-        x_pts = [d for d in ch_data if d["source"] == "x"]
-        src_pts = [d for d in ch_data if d["source"] == "src"]
+        if support is not None:
+            x_pts = [d for d in ch_data if d.get("fit_mode") != "compton_kn"]
+            src_pts = [d for d in ch_data if d.get("fit_mode") == "compton_kn"]
+        else:
+            x_pts = [d for d in ch_data if d["source"] == "x"]
+            src_pts = [d for d in ch_data if d["source"] == "src"]
 
         if x_pts:
             ax.errorbar(
                 [d["E"] for d in x_pts], [d["resolution"] for d in x_pts],
                 yerr=[value if np.isfinite(value := _number(d.get("resolution_err"))) and value > 0 else 0 for d in x_pts],
                 fmt="s", mfc="white", ms=6, elinewidth=1, capsize=3,
-                barsabove=True, zorder=1, label=f"x CH{ch}",
+                barsabove=True, zorder=1, label="Photopeak FWHM" if support is not None else f"x CH{ch}",
             )
         if src_pts:
             ax.errorbar(
                 [d["E"] for d in src_pts], [d["resolution"] for d in src_pts],
                 yerr=[value if np.isfinite(value := _number(d.get("resolution_err"))) and value > 0 else 0 for d in src_pts],
                 fmt="^", mfc="white", ms=6, elinewidth=1, capsize=3,
-                barsabove=True, zorder=0, label=f"source CH{ch}",
+                barsabove=True, zorder=0, label="Compton edge broadening" if support is not None else f"source CH{ch}",
             )
 
         suspect = [point for point in ch_data if point.get("quality_suspect")]
@@ -940,15 +977,19 @@ class ECL3Processor:
 
         all_E = np.array([d["E"] for d in ch_data])
         for energies, params, style, band in (
-            (all_E[all_E <= e_cut], res_low_params, "r--", f"≤ {e_cut:g}"),
-            (all_E[all_E > e_cut], res_high_params, "g--", f"> {e_cut:g}"),
+            (all_E[all_E <= e_cut], res_low_params, "r--", "low"),
+            (all_E[all_E > e_cut], res_high_params, "g--", "high"),
         ):
+            if support is not None:
+                energies = np.asarray(support.get(band, []))
             if params is None or not len(energies):
                 continue
             evaluation = np.geomspace(energies.min(), energies.max(), 100)
-            ax.plot(evaluation, res_fit(evaluation, *params), style, label=f"resolution fit {band} keV")
+            ax.plot(evaluation, res_fit(evaluation, *params, physical=support is not None), style,
+                    label=f"{energies.min():g}–{energies.max():g} keV")
 
-        ax.axvline(e_cut, color="gray", ls="--", lw=0.5)
+        if support is None:
+            ax.axvline(e_cut, color="gray", ls="--", lw=0.5)
         ax.set_xscale("log")
         ax.set_yscale("log")
         ax.set_xlabel("Energy (keV)")

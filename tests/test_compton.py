@@ -84,6 +84,26 @@ def test_cobalt_edges_share_gain_and_have_saved_covariance():
     assert fit["model_parameters"]["gamma_energies_keV"] == [1173.228, 1332.492]
 
 
+@pytest.mark.parametrize("gammas", [(511., 1274.537), (1274.537, 511.)])
+def test_independent_doublet_reconstructs_both_ordered_edges(gammas):
+    x = np.arange(4., 6500., 8.)
+    low_high_edges = {511.: 1500., 1274.537: 4840.}
+    edges = [low_high_edges[gamma] for gamma in gammas]
+    sigma = {511.: 125., 1274.537: 125. * np.sqrt(compton_edge_energy(1274.537) / compton_edge_energy(511.))}
+    norm = {511.: 6e5, 1274.537: 3e5}
+    params = parameters(gammas[0], companions=gammas[1:])
+    params.update(edge_ADC=edges[0], edge_ADCs=edges, sigma_ADC=sigma[gammas[0]],
+                  amplitudes=[norm[g] for g in gammas], integration_bin_width_ADC=8.)
+    observed = evaluate_compton(x, params)
+    fit = fit_compton_edge(x, observed, np.sqrt(np.maximum(observed, 1.)), gamma_energy_keV=gammas[0],
+                          companion_energies_keV=gammas[1:], window=[720., 6200.],
+                          expected_center=edges[0] * .97, independent_endpoints=True)
+    saved = json.loads(json.dumps(fit["model_parameters"]))
+    assert saved["edge_ADCs"] == pytest.approx(edges, abs=1.)
+    assert np.linalg.det(fit["edge_covariance_ADC2"]) > 0
+    np.testing.assert_allclose(evaluate_compton(fit["x_fit"], saved), fit["best_fit"])
+
+
 def test_automatic_sodium_fit_keeps_the_selected_high_gamma_identity():
     x = np.arange(4., 6500., 8.)
     params = parameters(1274.537, companions=(511.,))

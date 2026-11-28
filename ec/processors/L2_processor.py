@@ -373,6 +373,9 @@ class ECL2Processor:
                         low_anchor = self.response_config.get("xray_anchor_raw_adc", {}).get(f"{float(peak_E):g}") if (
                             data_type == "x" and plastic_channel
                         ) else None
+                        xray_guide = self.response_config.get("xray_peak_guides_raw_adc", {}).get(f"{float(peak_E):g}") if (
+                            data_type == "x" and plastic_channel
+                        ) else None
                         payload_line = next((line for line in source_lines
                                              if np.isclose(line["energy_keV"], float(peak_E), rtol=1e-10, atol=1e-8)),
                                             configured_analysis if data_type == "x" else {})
@@ -418,12 +421,16 @@ class ECL2Processor:
                             peak_window = [center_guess - half_span, center_guess + half_span]
                             window_source = "energy_ratio"
                         detection_config = dict(cfg.get("peak_detection") or {})
-                        if low_anchor is not None:
+                        if low_anchor is not None or xray_guide is not None:
                             frame = signal["df"]
                             positive = frame["amp"].gt(0)
                             factor = float((frame.loc[positive, "amp_corr"] / frame.loc[positive, "amp"]).median())
-                            detection_config.update(expected_center=float(low_anchor) * factor,
+                            center = xray_guide["center"] if xray_guide is not None else low_anchor
+                            detection_config.update(expected_center=float(center) * factor,
                                                     expected_tolerance=.2, infer_noise=False)
+                            if xray_guide is not None:
+                                configured_window = [float(edge) * factor for edge in xray_guide["window"]]
+                                detection_config["reviewed_xray_sigma"] = float(xray_guide["sigma"]) * factor
                         if self.analysis_contract:
                             detection_config["background_model"] = payload_line.get("background", configured_analysis.get("background", "lin"))
                             anchors = payload_line.get("center_anchor", [None] * 4)
@@ -447,6 +454,9 @@ class ECL2Processor:
                             peak_window = None
                             window_source = "auto"
                             manual_override = None
+                        if xray_guide is not None and (manual_override is None or peak_window is None):
+                            peak_window = configured_window
+                            window_source = "reviewed_xray_guide"
                         if compton:
                             detection_config["companion_energies_keV"] = [float(energy) for energy in peak_energies
                                                                         if not np.isclose(energy, peak_E)]
@@ -492,7 +502,7 @@ class ECL2Processor:
                                 prev_center = float(fit["center"])
                                 prev_energy = float(peak_E)
                         except Exception as exc:
-                            if (data_type == "x" and plastic_channel and low_anchor is None
+                            if (data_type == "x" and plastic_channel and low_anchor is None and xray_guide is None
                                     and only_point is None and manual_override is None):
                                 records.append({"channel": ch, "E": float(peak_E), "source": data_type,
                                                 "fit_performed": False, "fit_status": "not_fitted",
@@ -510,12 +520,13 @@ class ECL2Processor:
                             "channel": int(ch),
                             "E": float(fit.get("E", peak_E)),
                             "feature": fit.get("feature", "photopeak"),
-                            **({"deposition_anchor": True} if (low_anchor is not None or
+                            **({"deposition_anchor": True} if (low_anchor is not None or xray_guide is not None or
                                (full_plastic_ec and plastic_channel and not compton and not cfg.get("automatic_window")
                                 and point_id in cfg.get("ec_windows", {})))
                                and fit["fit_quality"].get("delta_bic_background", 0.) >= 6
                                and (fit["fit_quality"].get("amplitude_snr") or 0.) >= 3
-                               and not fit["fit_quality"].get("center_at_boundary") else {}),
+                               and not (fit["fit_quality"].get("center_at_boundary")
+                                        or fit["fit_quality"].get("reviewed_width_at_boundary")) else {}),
                             **{key: fit[key] for key in ("model", "source_energy_keV", "gamma_energy_keV", "edge_energy_keV") if key in fit},
                             "center": float(fit["center"]),
                             "center_err": float(fit["center_err"]),
@@ -1177,7 +1188,7 @@ class ECL2Processor:
 
     @staticmethod
     def _compton_line_fit(fit, gamma_energy, energy_key, channel):
-        """Express one endpoint of a shared-gain fit with its correlated error."""
+        """Express one endpoint of a joint fit with its correlated error."""
         from ...common.compton import FWHM_PER_SIGMA, compton_edge_energy
 
         model = fit["model_parameters"]
@@ -1191,17 +1202,20 @@ class ECL2Processor:
         index = next(index for index, energy in enumerate(gammas)
                      if np.isclose(energy, gamma_energy, rtol=1e-10, atol=1e-8))
         ratio = float(ratios[index])
-        center = model["edge_ADC"] * ratio
+        independent = "edge_ADCs" in model
+        centers = np.asarray(model.get("edge_ADCs", model["edge_ADC"] * ratios))
+        endpoint_covariance = np.asarray(fit.get("edge_covariance_ADC2", covariance[0, 0] * np.outer(ratios, ratios)))
+        edge_sigma_covariance = np.asarray(fit.get("edge_sigma_covariance_ADC2", covariance[0, 1] * ratios))
+        center = centers[index]
         sigma = model["sigma_ADC"] * np.sqrt(ratio)
-        center_error = float(np.sqrt(max(covariance[0, 0], 0))) * ratio
+        center_error = float(np.sqrt(max(endpoint_covariance[index, index], 0)))
         sigma_error = float(np.sqrt(max(covariance[1, 1], 0))) * np.sqrt(ratio)
-        center_sigma_covariance = float(covariance[0, 1]) * ratio**1.5
+        center_sigma_covariance = float(edge_sigma_covariance[index]) * np.sqrt(ratio)
         resolution_error = 100 * FWHM_PER_SIGMA * np.sqrt(max(
             (sigma_error / center)**2 + (sigma * center_error / center**2)**2
             - 2 * sigma * center_sigma_covariance / center**3, 0))
         signature = hashlib.sha256(json.dumps([model, fit["parameter_covariance"]], sort_keys=True).encode()).hexdigest()[:16]
         order = np.argsort(energies)
-        endpoint_covariance = covariance[0, 0] * np.outer(ratios, ratios)
         return {**fit, "E": float(energies[index]), "gamma_energy_keV": float(gamma_energy),
                 "source_energy_keV": float(gamma_energy), "edge_energy_keV": float(energies[index]),
                 "center": float(center), "center_err": center_error,
@@ -1212,10 +1226,11 @@ class ECL2Processor:
                 "resolution": float(100 * FWHM_PER_SIGMA * sigma / center),
                 "resolution_err": float(resolution_error), "center_sigma_covariance": center_sigma_covariance,
                 "fit_group": f"{energy_key}:CH{channel}:compton:{signature}",
-                "joint_fit": {"model": "klein_nishina_gaussian", "shared_gain": True,
-                              "independent_endpoints": False,
+                "joint_fit": {"model": "klein_nishina_gaussian", "shared_gain": not independent,
+                              "independent_endpoints": independent,
                               "gamma_energies_keV": [gammas[int(i)] for i in order],
                               "edge_energies_keV": energies[order].tolist(),
+                              "edge_centers_ADC": centers[order].tolist(),
                               "center_energy_order_keV": energies[order].tolist(),
                               "center_covariance_ADC2": endpoint_covariance[np.ix_(order, order)].tolist(),
                               "parameter_names": fit["parameter_names"],
@@ -1288,6 +1303,24 @@ class ECL2Processor:
                 **extra,
                 "signal_input_quality": signal_quality, "background_input_quality": background_quality}
 
+    @staticmethod
+    def _fit_guided_xray(x, y, err, center, sigma, bin_width):
+        """Fit a reviewed full-energy hypothesis over a free local continuum."""
+        center_lo = max(float(x[0]), center - .9 * sigma)
+        center_hi = min(float(x[-1]), center + .9 * sigma)
+        if not np.isfinite([center, sigma]).all() or sigma < bin_width or center_lo >= center_hi:
+            raise ValueError("X-ray spectrum window does not overlap the reviewed peak guide")
+        model = GaussianModel(prefix="g_") + LinearModel(prefix="b_")
+        parameters = model.make_params(b_intercept=float(np.median(y)), b_slope=0.)
+        parameters["g_center"].set(value=float(np.clip(center, center_lo, center_hi)), min=center_lo, max=center_hi)
+        parameters["g_sigma"].set(value=sigma, min=max(bin_width / 2, .45 * sigma), max=1.6 * sigma)
+        height = max(float(np.max(y) - np.median(y)), np.finfo(float).eps)
+        parameters["g_amplitude"].set(value=height * sigma * np.sqrt(2 * np.pi), min=0.)
+        result = model.fit(y, parameters, x=x, weights=1. / err)
+        if not result.success:
+            raise RuntimeError("Reviewed X-ray peak fit failed")
+        return result
+
     def _fit_energy_spectrum(
         self,
         energy_key: str,
@@ -1317,11 +1350,16 @@ class ECL2Processor:
                 and float(forced_peak_energy) >= float(self.response_config.get("compton_min_gamma_keV", 200))):
             from ...common.compton import FWHM_PER_SIGMA, fit_compton_edge
             settings = peak_config or {}
+            independent_endpoints = (
+                self.response_payload.upper() in {"10B", "11B"} and channel == 3
+                and energy_key.lower() in {"src_na22", "src_co60"}
+            )
             fitted = fit_compton_edge(
                 mids, net, np.maximum(net_err, np.finfo(float).eps),
                 gamma_energy_keV=forced_peak_energy, window=forced_window,
                 expected_center=settings.get("expected_center"),
                 companion_energies_keV=settings.get("companion_energies_keV"),
+                independent_endpoints=independent_endpoints,
             )
             center, sigma = fitted["center"], fitted["sigma"]
             resolution = FWHM_PER_SIGMA * sigma / center * 100
@@ -1347,10 +1385,20 @@ class ECL2Processor:
                          "background_fit": fitted["background_fit"]}
             return fit, plot_data
 
-        candidate, detection = detect_photopeak_for_fit(mids, net, net_err, window=forced_window, config=peak_config)
-        peak_x = candidate.center
+        settings = peak_config or {}
+        reviewed_width = (settings.get("reviewed_xray_sigma") if energy_key.endswith("keV")
+                          and compton_enabled(self.response_payload, channel, self.response_config) else None)
+        if reviewed_width is None:
+            candidate, detection = detect_photopeak_for_fit(mids, net, net_err, window=forced_window, config=settings)
+            peak_x, sigma_guess = candidate.center, candidate.sigma
+        else:
+            peak_x, sigma_guess = settings["expected_center"], reviewed_width
+            detection = {"algorithm": "reviewed_xray_guide", "noise_boundary": None,
+                         "selected_center": peak_x, "reference_sigma": sigma_guess}
         if forced_window is not None:
             lo, hi = map(float, forced_window)
+        elif reviewed_width is not None:
+            lo, hi = peak_x - 3.5 * sigma_guess, peak_x + 3.5 * sigma_guess
         else:
             lo, hi = candidate.window
             if detection["noise_boundary"] is not None:
@@ -1362,14 +1410,25 @@ class ECL2Processor:
 
         if len(x_fit) < 8:
             raise RuntimeError("Resolved peak has too few fit bins; reduce bin_width or select a wider window")
-        mode, result, rsquared, _ = self._select_best_fit(
-            x_fit, y_fit, err_fit, peak_x,
-            lo if self.analysis_contract else max(lo, peak_x - 1.5 * candidate.sigma),
-            hi if self.analysis_contract else min(hi, peak_x + 1.5 * candidate.sigma), bin_width, candidate.sigma,
-            center_anchor=(peak_config or {}).get("expected_center"),
-        )
+        if reviewed_width is None:
+            mode, result, rsquared, _ = self._select_best_fit(
+                x_fit, y_fit, err_fit, peak_x,
+                lo if self.analysis_contract else max(lo, peak_x - 1.5 * sigma_guess),
+                hi if self.analysis_contract else min(hi, peak_x + 1.5 * sigma_guess), bin_width, sigma_guess,
+                center_anchor=settings.get("expected_center"),
+            )
+        else:
+            mode = "lin + gaus"
+            result = self._fit_guided_xray(x_fit, y_fit, err_fit, peak_x, sigma_guess, bin_width)
+            rsquared = self._calculate_rsquared(y_fit, result.best_fit)
         quality = fit_quality(result, x_fit, y_fit, err_fit,
                               selection_warnings=detection.get("selection_warnings"))
+        if reviewed_width is not None:
+            width = result.params["g_sigma"]
+            if min(width.value - width.min, width.max - width.value) < 0.05 * reviewed_width:
+                quality.update(reviewed_width_at_boundary=True, accepted=False, quality_pass=False,
+                               suspect=True, status="suspect")
+                quality["warnings"].append("Fitted width reaches the reviewed X-ray guide boundary")
         comps = result.eval_components(x=x_fit)
 
         center = float(result.params["g_center"].value)

@@ -1,13 +1,15 @@
 """Interactive EC regression coverage with real histograms and peak fitting."""
 
 import hashlib
+from types import SimpleNamespace
 
+from matplotlib.axes import Axes
 import numpy as np
 import pandas as pd
 import pytest
 from calibration_lib.common.utils import read_json, write_json, write_parquet
 from calibration_lib.ec.processors.L2_processor import ECL2Processor
-from calibration_lib.ec.processors.L3_processor import ECL3Processor
+from calibration_lib.ec.processors.L3_processor import ECL3Processor, res_fit
 from calibration_lib.workbench.compute import ComputeAdapter
 from calibration_lib.workbench.ec_interactive import ECInspector, point_id
 
@@ -263,6 +265,69 @@ def test_l3_exclusion_uses_stable_peak_identity_and_does_not_modify_l2(tmp_path,
     assert overview["diagnostics"]["n_used"] == 3
     assert len(overview["curve"]["x"]) == 250
     assert abs(overview["points"][0]["residual_keV"]) < 1e-6
+
+
+def test_plastic_calibration_plots_only_identified_anchors_and_signed_residuals(tmp_path, monkeypatch):
+    processor = ECL3Processor("10B", tmp_path)
+    peak = {"source": "x", "deposition_anchor": True, "E": 25., "center": 120., "center_err": 1.}
+    edge = {"source": "src", "fit_mode": "compton_kn", "E": 340., "center": 1705., "center_err": 3.}
+    excluded = {**edge, "E": 477., "center": 2700., "sigma": 20., "resolution": 7.}
+    candidate = {**peak, "E": 100., "center": 80., "deposition_anchor": False}
+    seen = {}
+    scatter = Axes.scatter
+
+    def capture(ax, x, y, *args, **kwargs):
+        seen[kwargs.get("label")] = (list(x), list(y))
+        return scatter(ax, x, y, *args, **kwargs)
+
+    monkeypatch.setattr(Axes, "scatter", capture)
+    figure = tmp_path / "energy.png"
+    processor._plot_ec_fit(3, [peak, edge], [peak, edge, excluded, candidate],
+                           SimpleNamespace(eval=lambda x: x / 5), 49., figure)
+    assert figure.stat().st_size > 0
+    assert seen["Excluded anchor"] == ([2700.], [477.])
+    assert seen["Fitted anchor"] == ([25., 340.], [1., -1.])
+    assert set(seen) == {"Excluded anchor", "Fitted anchor"}
+
+
+def test_plastic_resolution_uses_separate_photopeak_and_edge_support(tmp_path, monkeypatch):
+    processor = ECL3Processor("11B", tmp_path)
+    peak = {"channel": 3, "source": "x", "deposition_anchor": True, "center_err": 1.,
+            "resolution_err": 1., "resolution": 20.}
+    points = [{**peak, "E": e, "center": 5 * e, "file": f"{e:g}keV"} for e in (20., 50., 65.)]
+    points.extend({**peak, "source": "src", "deposition_anchor": False, "fit_mode": "compton_kn",
+                   "E": e, "center": 5 * e, "file": f"source_{e:g}", "resolution": 7.}
+                  for e in (340., 477., 960.))
+    result = {"calibration_params": {}, "output_figures": [], "fit_weight_fallbacks": []}
+    monkeypatch.setattr(processor, "_plot_ec_fit", lambda *args: None)
+    monkeypatch.setattr(processor, "_plot_resolution_fit", lambda *args: None)
+    processor._fit_channel(3, points, points, "sample", 49., result)
+    fitted = result["calibration_params"]["3"]
+    assert fitted["resolution_support_keV"] == {"low": [20., 65.], "high": [340., 960.]}
+    assert fitted["resolution_observable"]["high"] == "compton_edge_broadening"
+    assert all(value >= 0 for band in ("low", "high") for value in fitted[f"resolution_{band}"])
+    assert np.isnan(res_fit(60., -1., 0., 1., physical=True))
+
+
+def test_plastic_overview_uses_saved_coordinates_and_keeps_review_candidate_selectable(tmp_path):
+    products = tmp_path / "products"
+    rows = [{**good_points()[0], "channel": 3, "E": 25., "center": 119., "deposition_anchor": True},
+            {**good_points()[0], "channel": 3, "E": 60., "center": 252., "lo": 140., "hi": 369.,
+             "window_source": "manual", "peak_detection": {"algorithm": "reviewed_xray_guide"}}]
+    for row in rows:
+        write_json(products / "10B/ec/L2/json" / f"{row['E']:g}keV_fit_results.l2.json", [row])
+    model = {"EC_low": [0., .2, 1.], "calibration_model": "deposited_energy", "calibration_points": [
+        {"point_id": "10B:ec:25keV:3:25", "center_ADC": 115., "energy_keV": 25., "residual_keV": 1.},
+    ]}
+    write_json(products / "10B/ec/L3/json/fixture_EC.l3.json", {"calibration_params": {"3": model}})
+    profile = {"fitting": {"plastic_compton": {"enabled": True, "plastic_tb_correction": "gain_surface"}}}
+    workbench = ECInspector(ComputeAdapter(tmp_path, acquisition=profile))
+    overview = workbench.overview("10B", products, 3)
+    fitted, candidate = overview["points"]
+    assert fitted["center"] == 115. and fitted["residual_keV"] == 1. and fitted["used"]
+    assert overview["diagnostics"]["max_abs_keV"] == 1.
+    assert candidate["center"] == 252. and candidate["lo"] == 140.
+    assert candidate["status"] == "unconfirmed" and not candidate["used"]
 
 
 def test_invalid_manual_ec_window_is_reported_without_faking_success(tmp_path, monkeypatch):

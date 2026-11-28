@@ -215,7 +215,8 @@ def test_cobalt_endpoints_share_one_fit_and_covariance_for_the_same_scope(tmp_pa
     rng = np.random.default_rng(845)
     x = np.arange(1., 1000., 2.)
     parameters = {"source_energy_keV": 1173.228, "gamma_energies_keV": [1173.228, 1332.492],
-                  "edge_ADC": 520., "sigma_ADC": 28., "amplitudes": [20000., 20000.],
+                  "edge_ADC": 520., "edge_ADCs": [520., 625.],
+                  "sigma_ADC": 28., "amplitudes": [20000., 20000.],
                   "background_intercept": 0., "background_slope": 0.,
                   "background_origin_ADC": 520., "background_scale_ADC": 400.}
     probabilities = evaluate_compton(x, parameters)
@@ -257,16 +258,18 @@ def test_cobalt_endpoints_share_one_fit_and_covariance_for_the_same_scope(tmp_pa
     first, second = records
     ratio = compton_edge_energy(1332.492) / compton_edge_energy(1173.228)
     assert first["center"] == pytest.approx(520., abs=10.)
-    assert second["center"] == pytest.approx(first["center"] * ratio, rel=1e-12)
-    assert second["center_err"] == pytest.approx(first["center_err"] * ratio, rel=1e-12)
+    assert second["center"] == pytest.approx(625., abs=12.)
+    assert second["center"] > first["center"] * ratio + 5.
     assert second["sigma"] == pytest.approx(first["sigma"] * np.sqrt(ratio), rel=1e-12)
     assert first["fit_group"] == second["fit_group"]
     assert first["model_parameters"] == second["model_parameters"]
     joint = first["joint_fit"]
     assert joint == second["joint_fit"]
-    assert joint["shared_gain"] and not joint["independent_endpoints"]
+    assert not joint["shared_gain"] and joint["independent_endpoints"]
     covariance = np.asarray(joint["center_covariance_ADC2"])
-    assert covariance[0, 1] == pytest.approx(first["center_err"] * second["center_err"])
+    assert np.linalg.det(covariance) > 0
+    assert joint["edge_centers_ADC"] == [first["center"], second["center"]]
+    assert covariance[0, 0] == pytest.approx(first["center_err"]**2)
     assert covariance[1, 1] == pytest.approx(second["center_err"]**2)
     assert result["outputs"][0]["points_updated"] == ["10B:ec:src_Co60:3:1173.23", "10B:ec:src_Co60:3:1332.49"]
     if automatic:

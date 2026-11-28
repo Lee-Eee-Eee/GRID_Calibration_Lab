@@ -22,6 +22,11 @@ def relative_residual_percent(measured, fitted):
         return np.where(measured > 0, 100 * (measured - fitted) / measured, np.nan)
 
 
+def evaluate_gain(temperature, bias, params):
+    overvoltage = bias - params["k"] * temperature - params["V0"]
+    return params["G0"] * overvoltage**2 * (-temperature**2 + params["b"] * temperature + params["c"])
+
+
 def _empty_tb_l2_record() -> Dict[str, float]:
     """对齐 cali_format/wiki 规范的空记录占位（11 字段全 0）。"""
     return {
@@ -466,15 +471,7 @@ class TBL2Processor:
         biases = np.array([d["bias"] for d in fit_data], dtype=float)
         gains = np.array([d["gain"] for d in fit_data], dtype=float)
 
-        x_data = np.column_stack([temps, biases])
-
-        def model(x):
-            t = x[:, 0]; v = x[:, 1]
-            k = fit_params["k"]
-            vov = v - k * t - fit_params["V0"]
-            return fit_params["G0"] * (vov ** 2) * (-(t ** 2) + fit_params["b"] * t + fit_params["c"])
-
-        pred = model(x_data)
+        pred = evaluate_gain(temps, biases, fit_params)
         residual = relative_residual_percent(gains, pred)
 
         fig = plt.figure(figsize=(12.5, 5.2))
@@ -488,8 +485,7 @@ class TBL2Processor:
             np.linspace(t_min, t_max, 40),
             np.linspace(b_min, b_max, 40),
         )
-        xx = np.stack([tt.ravel(), bb.ravel()], axis=1)
-        zz = model(xx).reshape(tt.shape)
+        zz = evaluate_gain(tt, bb, fit_params)
 
         ax3d.plot_surface(tt, bb, zz, alpha=0.48, cmap="viridis", linewidth=0, antialiased=True)
         ax3d.set_xlabel("Temperature (degC)")

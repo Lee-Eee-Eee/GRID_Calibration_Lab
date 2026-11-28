@@ -27,6 +27,28 @@ _XRAY_ANCHORS = {
             "47": 254., "49": 258., "50": 274., "51": 270., "55": 286.},
 }
 
+# Center, width and window in uncorrected ADC. Reviewed against independent
+# X-ray energies and CH3 spectra from the three non-illuminating slots.
+_XRAY_PEAK_GUIDES = {
+    "10B": {
+        "15": (53., 18.2, 43.3, 120.9),
+        "47": (200., 29., 103., 297.),
+        "49": (208., 29., 111., 305.),
+        "50": (214., 30., 113., 315.),
+        "51": (217., 30., 112., 322.),
+        "53": (227., 31., 122., 332.),
+        "55.1": (236., 31.5, 125., 353.),
+        "60": (259., 33., 143., 375.),
+    },
+    "11B": {
+        "20": (96., 22., 85., 162.),
+        "25": (125., 26., 112., 207.),
+        "53": (283., 37., 156., 410.),
+        "60": (320., 40., 181., 459.),
+        "65": (349., 41., 204., 494.),
+    },
+}
+
 
 def _waveform_endpoints(path: Path) -> dict[str, float]:
     """Read channel clock endpoints from 560-byte waveform packets.
@@ -209,6 +231,8 @@ def build_plastic_profile(payload: str, raw_root: Path, *, shared_root: Path | N
         }
         profile["fitting"]["plastic_compton"].update(
             plastic_tb_correction="gain_surface", xray_anchor_raw_adc=dict(_XRAY_ANCHORS[payload]),
+            xray_peak_guides_raw_adc={energy: {"center": center, "sigma": sigma, "window": [lo, hi]}
+                                       for energy, (center, sigma, lo, hi) in _XRAY_PEAK_GUIDES[payload].items()},
             crystal_ec_fit="piecewise_odr",
         )
     profile["reading_basis"] = {
